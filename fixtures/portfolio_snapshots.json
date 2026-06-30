@@ -1,0 +1,17 @@
+{
+  "standard": {
+    "total_value": "10000.00",
+    "cash": "10000.00",
+    "buying_power": "10000.00"
+  },
+  "low_cash": {
+    "total_value": "10000.00",
+    "cash": "2500.00",
+    "buying_power": "2500.00"
+  },
+  "small_account": {
+    "total_value": "500.00",
+    "cash": "500.00",
+    "buying_power": "500.00"
+  }
+}

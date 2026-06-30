@@ -1,0 +1,100 @@
+"""Settings loaded from the environment.
+
+Values mirror the bot where applicable (for example MIN_CONFIDENCE_TO_TRADE=62). Nothing here
+reads secrets; account numbers and tokens are supplied at call time, never defaulted.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+
+VALID_ENVIRONMENTS = ("dry_run", "paper", "live")
+
+
+class ConfigError(Exception):
+    """Raised when an environment value cannot be parsed into a valid setting."""
+
+
+def _to_bool(value: str | None, default: bool = False) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _to_decimal(value: str | None, default: Decimal) -> Decimal:
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return Decimal(value.strip())
+    except Exception as exc:  # noqa: BLE001 - surface a clear config error
+        raise ConfigError(f"Expected a numeric value, got {value!r}") from exc
+
+
+def _to_int(value: str | None, default: int) -> int:
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return int(value.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Expected an integer, got {value!r}") from exc
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Resolved runtime configuration for the broker-assistant."""
+
+    environment: str = "dry_run"
+    log_dir: Path = Path("./logs")
+    enable_real_mcp: bool = False
+    enable_real_mcp_orders: bool = False
+    alerts_journal_path: Path = Path("../tqqq-sqqq-alerts/alerts_journal.csv")
+    position_state_path: Path = Path("../tqqq-sqqq-alerts/position_state.json")
+    min_confidence_to_trade: int = 62
+    max_daily_loss_pct: Decimal = Decimal("0.02")
+    max_weekly_loss_pct: Decimal = Decimal("0.05")
+    max_position_pct: Decimal = Decimal("0.10")
+    min_cash_pct: Decimal = Decimal("0.20")
+    max_risk_pct: Decimal = Decimal("0.01")
+    allowed_symbols: tuple[str, ...] = ("TQQQ", "SQQQ")
+
+    def __post_init__(self) -> None:
+        if self.environment not in VALID_ENVIRONMENTS:
+            raise ConfigError(
+                f"TRADING_ENV must be one of {VALID_ENVIRONMENTS}, got {self.environment!r}"
+            )
+
+    @property
+    def is_live(self) -> bool:
+        return self.environment == "live"
+
+
+def load_settings(env: dict[str, str] | None = None) -> Settings:
+    """Build a :class:`Settings` from a mapping (defaults to ``os.environ``)."""
+
+    source = os.environ if env is None else env
+
+    allowed_raw = source.get("ALLOWED_SYMBOLS", "TQQQ,SQQQ")
+    allowed = tuple(s.strip().upper() for s in allowed_raw.split(",") if s.strip())
+
+    return Settings(
+        environment=(source.get("TRADING_ENV") or "dry_run").strip().lower(),
+        log_dir=Path(source.get("LOG_DIR") or "./logs"),
+        enable_real_mcp=_to_bool(source.get("ENABLE_REAL_MCP"), False),
+        enable_real_mcp_orders=_to_bool(source.get("ENABLE_REAL_MCP_ORDERS"), False),
+        alerts_journal_path=Path(
+            source.get("ALERTS_JOURNAL_PATH") or "../tqqq-sqqq-alerts/alerts_journal.csv"
+        ),
+        position_state_path=Path(
+            source.get("POSITION_STATE_PATH") or "../tqqq-sqqq-alerts/position_state.json"
+        ),
+        min_confidence_to_trade=_to_int(source.get("MIN_CONFIDENCE_TO_TRADE"), 62),
+        max_daily_loss_pct=_to_decimal(source.get("MAX_DAILY_LOSS_PCT"), Decimal("0.02")),
+        max_weekly_loss_pct=_to_decimal(source.get("MAX_WEEKLY_LOSS_PCT"), Decimal("0.05")),
+        max_position_pct=_to_decimal(source.get("MAX_POSITION_PCT"), Decimal("0.10")),
+        min_cash_pct=_to_decimal(source.get("MIN_CASH_PCT"), Decimal("0.20")),
+        max_risk_pct=_to_decimal(source.get("MAX_RISK_PCT"), Decimal("0.01")),
+        allowed_symbols=allowed or ("TQQQ", "SQQQ"),
+    )

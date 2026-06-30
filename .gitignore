@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Environment / secrets
+.env
+*.env
+!.env.example
+
+# Audit logs (append-only runtime data; never commit contents)
+logs/*.jsonl
+
+# OS
+.DS_Store
+Thumbs.db
