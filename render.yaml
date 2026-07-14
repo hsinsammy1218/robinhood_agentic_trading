@@ -94,6 +94,9 @@ services:
         sync: false
       - key: DISCORD_WEBHOOK_URL
         sync: false
+      # Read-only GitHub PAT so Render can clone private tqqq_sqqq_alerts (skip if that repo is public).
+      - key: GITHUB_TOKEN
+        sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY

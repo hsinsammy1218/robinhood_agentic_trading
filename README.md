@@ -58,6 +58,10 @@ Append-only JSONL, one event per line, under `LOG_DIR` (default `./logs`):
 Secrets (tokens, API keys, account numbers, personal identifiers) are redacted before write. If a
 log write fails, the logger becomes unhealthy and live order submission is blocked.
 
+Set `LOG_BACKEND=supabase` or `dual` to also insert events into Supabase `audit_events` (see
+`supabase/audit_events.sql`). Use the **service role key** on the server only; enable RLS on the
+table with no public policies.
+
 ## Setup
 
 ```bash
@@ -136,6 +140,7 @@ disk is the only shape that preserves state.
 3. Fill in the `sync: false` secrets in the dashboard:
    - `ROBINHOOD_ACCOUNT_NUMBER`, `ROBINHOOD_MCP_AUTHORIZATION` (Bearer token)
    - `KLICKANALYTICS_CLI_API_KEY` (signal engine market data), `DISCORD_WEBHOOK_URL` (optional)
+   - `GITHUB_TOKEN` if `tqqq_sqqq_alerts` is **private** (read-only PAT); otherwise make that repo public and omit the token.
 4. Deploy. It starts in **`dry_run`** against the mock broker. Watch the logs for
    a full cycle (signal → risk check → prepared order).
 5. To go live, flip the four `TODO-LIVE` env vars in `render.yaml` (or the
