@@ -25,7 +25,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from .approval import format_approval_block
-from .audit_logger import AuditLogger
+from .audit_logger import create_audit_logger
 from .broker.factory import create_broker
 from .config import Settings, load_settings
 from .executor import Executor
@@ -183,6 +183,10 @@ def save_runner_state(path: Path, state: RunnerState) -> None:
 
 
 def validate_runner_settings(settings: Settings) -> None:
+    from .log_backend import validate_log_backend_settings
+
+    validate_log_backend_settings(settings)
+
     if not settings.auto_approve:
         return
     if settings.is_live:
@@ -317,11 +321,7 @@ class AssistantRunner:
         validate_runner_settings(settings)
         self.settings = settings
         self.run_context = RunContext(environment=settings.environment)
-        self.logger = AuditLogger(
-            log_dir=settings.log_dir,
-            run_id=self.run_context.run_id,
-            environment=settings.environment,
-        )
+        self.logger = create_audit_logger(settings, run_id=self.run_context.run_id)
         self.broker = create_broker(settings)
         account = settings.account_number or "DRY-RUN-ACCOUNT"
         self.executor = Executor(

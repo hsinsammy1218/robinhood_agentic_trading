@@ -1,8 +1,8 @@
-"""Production-grade, append-only JSONL audit trail.
+"""Production-grade audit trail (JSONL, Supabase, or both).
 
-Every meaningful step of the signal -> risk -> approval -> order workflow is written as one JSON
-object per line. Files are opened in append mode only; existing logs are never truncated. The
-``logs`` directory is created on first write. Sensitive values are redacted before serialization.
+Every meaningful step of the signal -> risk -> approval -> order workflow is written as one redacted
+event. The default backend is append-only JSONL under ``LOG_DIR``; set ``LOG_BACKEND=supabase`` or
+``dual`` to persist to Supabase as well.
 
 If any write fails, the logger becomes unhealthy. The executor consults :meth:`AuditLogger.is_healthy`
 (via :meth:`assert_logging_healthy`) before submitting a live order, so a broken audit trail blocks
@@ -11,19 +11,23 @@ live trading rather than letting an untraceable order through.
 
 from __future__ import annotations
 
-import json
-import sys
 import traceback
-from datetime import datetime
-from decimal import Decimal
-from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
+from .config import Settings
+from .log_backend import (
+    CallableLogBackend,
+    JsonlLogBackend,
+    LogBackend,
+    category_for_filename,
+    create_log_backend,
+    report_log_backend_failure,
+)
 from .redaction import redact
 from .run_context import utc_now_iso
 
-# Log file names.
+# Log file names (JSONL categories).
 SIGNALS_LOG = "signals.jsonl"
 RISK_CHECKS_LOG = "risk_checks.jsonl"
 APPROVALS_LOG = "approvals.jsonl"
@@ -73,25 +77,32 @@ class LoggingUnavailableError(RuntimeError):
     """Raised when the audit trail is unhealthy and live trading must be blocked."""
 
 
-def _json_default(value: Any) -> Any:
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, datetime):
-        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, Path):
-        return str(value)
-    return str(value)
+def create_audit_logger(settings: Settings, *, run_id: str) -> "AuditLogger":
+    """Build an :class:`AuditLogger` using ``settings.log_backend``."""
+
+    return AuditLogger(
+        log_dir=settings.log_dir,
+        run_id=run_id,
+        environment=settings.environment,
+        backend=create_log_backend(settings),
+    )
 
 
 class AuditLogger:
-    """Writes redacted audit events to per-category JSONL files."""
+    """Writes redacted audit events via a pluggable backend (JSONL / Supabase / dual)."""
 
-    def __init__(self, log_dir: str | Path, run_id: str, environment: str) -> None:
+    def __init__(
+        self,
+        log_dir: str | Path,
+        run_id: str,
+        environment: str,
+        *,
+        backend: LogBackend | None = None,
+    ) -> None:
         self.log_dir = Path(log_dir)
         self.run_id = run_id
         self.environment = environment
+        self._backend: LogBackend = backend or JsonlLogBackend(self.log_dir)
         self._write_failed = False
 
     # -- health -----------------------------------------------------------------
@@ -127,26 +138,15 @@ class AuditLogger:
 
     # -- writing ----------------------------------------------------------------
 
-    def _write_line(self, path: Path, line: str) -> None:
-        """Append a single line to ``path``. Isolated so tests can simulate a write failure."""
-
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-
     def _write(self, filename: str, source: str, event_type: str, event: dict) -> dict:
         envelope = self._build_envelope(source, event_type, event)
         redacted = redact(envelope)
+        category = category_for_filename(filename)
         try:
-            self.log_dir.mkdir(parents=True, exist_ok=True)
-            path = self.log_dir / filename
-            line = json.dumps(redacted, default=_json_default, ensure_ascii=False)
-            self._write_line(path, line)
-        except OSError as exc:
+            self._backend.append(category, redacted)
+        except Exception as exc:  # noqa: BLE001 - any write failure blocks live trading
             self._write_failed = True
-            print(
-                f"[audit_logger] FAILED to write {filename}: {exc!r}",
-                file=sys.stderr,
-            )
+            report_log_backend_failure(category, exc)
         return redacted
 
     # -- public API -------------------------------------------------------------
@@ -207,3 +207,11 @@ class AuditLogger:
         return self._write(
             DAILY_SUMMARY_LOG, event.pop("source", "cursor"), "daily_summary", event
         )
+
+
+__all__ = [
+    "AuditLogger",
+    "CallableLogBackend",
+    "LoggingUnavailableError",
+    "create_audit_logger",
+]

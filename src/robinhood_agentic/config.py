@@ -56,6 +56,9 @@ class Settings:
     mcp_url: str = "https://agent.robinhood.com/mcp/trading"
     robinhood_mcp_authorization: str = ""
     runner_state_path: Path = Path("./logs/runner_state.json")
+    log_backend: str = "jsonl"
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
     alerts_journal_path: Path = Path("../tqqq-sqqq-alerts/alerts_journal.csv")
     position_state_path: Path = Path("../tqqq-sqqq-alerts/position_state.json")
     min_confidence_to_trade: int = 62
@@ -100,6 +103,9 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         mcp_url=(source.get("ROBINHOOD_MCP_URL") or "https://agent.robinhood.com/mcp/trading").strip(),
         robinhood_mcp_authorization=(source.get("ROBINHOOD_MCP_AUTHORIZATION") or "").strip(),
         runner_state_path=Path(source.get("RUNNER_STATE_PATH") or "./logs/runner_state.json"),
+        log_backend=(source.get("LOG_BACKEND") or "jsonl").strip().lower(),
+        supabase_url=(source.get("SUPABASE_URL") or "").strip(),
+        supabase_service_role_key=(source.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip(),
         alerts_journal_path=Path(
             source.get("ALERTS_JOURNAL_PATH") or "../tqqq-sqqq-alerts/alerts_journal.csv"
         ),

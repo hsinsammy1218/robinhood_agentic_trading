@@ -60,7 +60,9 @@ log write fails, the logger becomes unhealthy and live order submission is block
 
 Set `LOG_BACKEND=supabase` or `dual` to also insert events into Supabase `audit_events` (see
 `supabase/audit_events.sql`). Use the **service role key** on the server only; enable RLS on the
-table with no public policies.
+table with no public policies. In `dual` mode JSONL is written first; if Supabase then fails, the
+stores can diverge until the event is re-persisted, but the logger marks itself unhealthy and live
+orders are blocked.
 
 ## Setup
 

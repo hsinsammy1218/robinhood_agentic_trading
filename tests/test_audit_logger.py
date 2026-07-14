@@ -164,10 +164,10 @@ def test_error_logging_includes_traceback(tmp_path):
 def test_logging_failure_marks_unhealthy(tmp_path, monkeypatch):
     logger = _logger(tmp_path)
 
-    def boom(_path, _line):
+    def boom(_category, _envelope):
         raise OSError("disk full")
 
-    monkeypatch.setattr(logger, "_write_line", boom)
+    monkeypatch.setattr(logger._backend, "append", boom)
     logger.log_signal({"ticker": "TQQQ"})
     assert not logger.is_healthy()
     with pytest.raises(LoggingUnavailableError):
@@ -178,10 +178,10 @@ def test_logging_failure_blocks_live_submit(tmp_path, monkeypatch, mock_broker):
     settings = load_settings({"TRADING_ENV": "live"})
     logger = AuditLogger(log_dir=tmp_path / "logs", run_id="run-live", environment="live")
 
-    def boom(_path, _line):
+    def boom(_category, _envelope):
         raise OSError("disk full")
 
-    monkeypatch.setattr(logger, "_write_line", boom)
+    monkeypatch.setattr(logger._backend, "append", boom)
     logger.log_signal({"ticker": "TQQQ"})  # fails -> unhealthy
 
     executor = Executor(

@@ -13,6 +13,7 @@ venv/
 .env
 *.env
 !.env.example
+scripts/.robinhood_mcp_oauth_cache.json
 
 # Audit logs (append-only runtime data; never commit contents)
 logs/*.jsonl
