@@ -4,10 +4,23 @@ Broker-assistant and risk-check layer for the [`tqqq-sqqq-alerts`](../tqqq-sqqq-
 
 The Python bot in `tqqq-sqqq-alerts` is the **strategy engine** and remains alert-only. This
 project is the **broker-assistant**: it consumes the bot's BUY / SELL / FLIP / CASH signals,
-validates them against hard risk rules, sizes positions, enforces an explicit approval gate, and
-records a production-grade audit trail. Real Robinhood MCP order placement is **disabled by
-default** and stays disabled until logging and the full test suite pass and the operator flips the
-environment latches.
+validates them against hard risk rules, sizes positions, auto-approves when configured, and
+records a production-grade audit trail.
+
+## Current status
+
+**Deployed and running** as a Render Background Worker with durable state on a persistent disk
+and audit events mirrored to Supabase.
+
+| Piece | Where |
+|-------|--------|
+| Runtime | Render worker `tqqq-agentic-trader` (`render.yaml`) — signal engine + broker-assistant in one loop |
+| Durable state | Render disk `/var/data` — journal, position state, JSONL logs, `runner_state.json` |
+| Audit trail | `LOG_BACKEND=dual` — local JSONL on disk **and** Supabase `audit_events` |
+| Trading mode | Live latches set in `render.yaml` (`TRADING_ENV=live`, MCP orders enabled, `AUTO_APPROVE=true`) |
+
+Secrets (`ROBINHOOD_*`, `SUPABASE_*`, market-data keys) live in the Render dashboard only. Local
+defaults remain dry-run / mock broker until you override them in `.env`.
 
 ## Allowed instruments
 
@@ -16,21 +29,21 @@ TQQQ, SQQQ, and cash only. No margin, options, crypto, futures, market orders, o
 ## Architecture
 
 ```
-tqqq-sqqq-alerts (signals)  ->  robinhood_agentic (validate + size + approve + log)  ->  broker
+tqqq-sqqq-alerts (signals)  ->  robinhood_agentic (validate + size + approve + log)  ->  Robinhood MCP
         |                                   |                                              |
-  alerts_journal.csv                  audit_logger.py  ->  logs/*.jsonl            MockRobinhoodClient (default)
-  position_state.json                                                              McpBrokerClient (gated)
+  alerts_journal.csv                  audit_logger.py  ->  /var/data/logs/*.jsonl     (live on Render)
+  position_state.json                                      + Supabase audit_events
 ```
 
-The assistant always talks to an injected `BrokerClient`. The default is `MockRobinhoodClient`
-(in-memory, no network). `McpBrokerClient` raises unless the real-MCP latches are explicitly
-enabled.
+Locally, the default broker is `MockRobinhoodClient` (in-memory, no network). On Render, live
+latches enable `McpBrokerClient`.
 
 ## Package layout
 
 - `src/robinhood_agentic/config.py` — settings loaded from environment.
 - `src/robinhood_agentic/models.py` — dataclasses (`ParsedAlert`, `TradeIntent`, `OrderDraft`, ...).
-- `src/robinhood_agentic/audit_logger.py` — append-only JSONL audit trail.
+- `src/robinhood_agentic/audit_logger.py` — audit trail (JSONL / Supabase / dual).
+- `src/robinhood_agentic/log_backend.py` — JSONL and Supabase persistence backends.
 - `src/robinhood_agentic/redaction.py` — strips secrets before writing logs.
 - `src/robinhood_agentic/run_context.py` — `run_id` / `signal_id` / environment helpers.
 - `src/robinhood_agentic/signals.py` — parse journal rows into signals and trade intents.
@@ -44,7 +57,11 @@ enabled.
 
 ## Audit logs
 
-Append-only JSONL, one event per line, under `LOG_DIR` (default `./logs`):
+**Production (`LOG_BACKEND=dual` on Render):** each event is written to JSONL on the Render disk
+and inserted into Supabase `public.audit_events` (schema in `supabase/audit_events.sql`). RLS is
+enabled with no public policies; the Render worker inserts with the **service role key**.
+
+**Local default (`LOG_BACKEND=jsonl`):** append-only JSONL under `LOG_DIR` (default `./logs`):
 
 | File | Contents |
 |------|----------|
@@ -56,13 +73,9 @@ Append-only JSONL, one event per line, under `LOG_DIR` (default `./logs`):
 | `daily_summary.jsonl` | End-of-run rollups |
 
 Secrets (tokens, API keys, account numbers, personal identifiers) are redacted before write. If a
-log write fails, the logger becomes unhealthy and live order submission is blocked.
-
-Set `LOG_BACKEND=supabase` or `dual` to also insert events into Supabase `audit_events` (see
-`supabase/audit_events.sql`). Use the **service role key** on the server only; enable RLS on the
-table with no public policies. In `dual` mode JSONL is written first; if Supabase then fails, the
-stores can diverge until the event is re-persisted, but the logger marks itself unhealthy and live
-orders are blocked.
+log write fails, the logger becomes unhealthy and live order submission is blocked. In `dual`
+mode JSONL is written first; if Supabase then fails, the stores can diverge until the event is
+re-persisted, but the logger marks itself unhealthy and live orders are blocked.
 
 ## Setup
 
@@ -115,55 +128,36 @@ Poll interval defaults to 30 seconds (`POLL_INTERVAL_SECONDS`). State is tracked
 apply, but there is no human confirmation per order. Only enable this when you accept fully
 automated execution.
 
-## Deploying to Render
+## Deployed infrastructure (Render + Supabase)
 
-Render runs this as a **single Background Worker** that hosts *both* bots. Cron
-jobs are not usable here: Render cron jobs cannot attach a persistent disk, and
-disks cannot be shared between services — so the append-only audit log and the
-`runner_state` dedup fingerprint would be lost on every run. A worker with a
-disk is the only shape that preserves state.
+Production runs as a **single Render Background Worker** that hosts *both* bots. Cron jobs are
+not usable here: they cannot attach a persistent disk, and disks cannot be shared between
+services — so the audit log and `runner_state` dedup fingerprint would be lost every run.
 
 **Layout**
 
-- The signal engine (`tqqq-sqqq-alerts`) is vendored as a git submodule under
-  `vendor/tqqq-sqqq-alerts`.
-- `render_start.sh` loops: run the signal engine once (`--market-hours-only`, so
-  it self-skips when the market is closed) to refresh `alerts_journal.csv`, then
-  run `python -m robinhood_agentic --once` to validate/size/execute the latest
-  row.
-- `render.yaml` declares the worker, a 1 GB persistent disk at `/var/data`, and
-  all env vars. Every stateful path (journal, position state, logs,
-  `runner_state.json`) lives on the disk so it survives deploys/restarts.
+- Signal engine (`tqqq-sqqq-alerts`) is vendored under `vendor/tqqq-sqqq-alerts`.
+- `render_start.sh` loops: run the signal engine once (`--market-hours-only`), then
+  `python -m robinhood_agentic --once`.
+- `render.yaml` — worker, 1 GB disk at `/var/data`, live trading env, `LOG_BACKEND=dual`.
+- Supabase — `audit_events` table (see `supabase/audit_events.sql`); `SUPABASE_URL` and
+  `SUPABASE_SERVICE_ROLE_KEY` set as Render secrets.
 
-**Steps**
+**Dashboard secrets** (do not commit): `ROBINHOOD_ACCOUNT_NUMBER`,
+`ROBINHOOD_MCP_AUTHORIZATION`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
+`KLICKANALYTICS_CLI_API_KEY`, optional `DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
 
-1. Push this repo (with the submodule) to GitHub.
-2. In Render: **New → Blueprint**, select this repo. It reads `render.yaml`.
-3. Fill in the `sync: false` secrets in the dashboard:
-   - `ROBINHOOD_ACCOUNT_NUMBER`, `ROBINHOOD_MCP_AUTHORIZATION` (Bearer token)
-   - `KLICKANALYTICS_CLI_API_KEY` (signal engine market data), `DISCORD_WEBHOOK_URL` (optional)
-   - `GITHUB_TOKEN` if `tqqq_sqqq_alerts` is **private** (read-only PAT); otherwise make that repo public and omit the token.
-4. Deploy. It starts in **`dry_run`** against the mock broker. Watch the logs for
-   a full cycle (signal → risk check → prepared order).
-5. To go live, flip the four `TODO-LIVE` env vars in `render.yaml` (or the
-   dashboard): `TRADING_ENV=live`, `ENABLE_REAL_MCP=true`,
-   `ENABLE_REAL_MCP_ORDERS=true`, `AUTO_APPROVE=true`.
+**Ops notes**
 
-**Caveats**
+- Paid Render tier (worker + disk). `autoDeploy` is off so pushes do not redeploy live infra.
+- Live + `AUTO_APPROVE=true` means fully automated real orders when risk checks pass.
+- Refresh MCP auth with `scripts/robinhood_mcp_login.py` and update the Render secret when the
+  Bearer token expires.
+- Signal-engine updates: `git submodule update --remote vendor/tqqq-sqqq-alerts`.
 
-- Requires a paid Render tier (worker + persistent disk).
-- `AUTO_APPROVE=true` + live latches = fully automated real orders, no per-order
-  human approval.
-- The `ROBINHOOD_MCP_AUTHORIZATION` Bearer token must stay valid; if it expires,
-  live orders fail until you rotate it in the dashboard.
-- Confirm `klickanalytics-cli` works from Render's IPs (no allowlist/quota surprises).
-- To pull signal-engine updates later: `git submodule update --remote vendor/tqqq-sqqq-alerts`.
+## Local checklist before testing live paths
 
-## Checklist before enabling live trading
-
-1. All test modules pass locally and in CI.
-2. `logs/` is writable and the audit-logger health check passes.
-3. Set `TRADING_ENV=live` (default is `dry_run`).
-4. Set both `ENABLE_REAL_MCP=true` and `ENABLE_REAL_MCP_ORDERS=true`.
-5. Every order still requires an explicit `APPROVE` reply in chat. The bot alert is never, on its
-   own, approval to trade.
+1. All test modules pass: `pytest tests/ -v`.
+2. Audit logger is healthy (`LOG_DIR` writable; Supabase env set if using `dual` / `supabase`).
+3. Live latches: `TRADING_ENV=live`, `ENABLE_REAL_MCP=true`, `ENABLE_REAL_MCP_ORDERS=true`.
+4. With `AUTO_APPROVE=false`, every order still needs an explicit `APPROVE` reply in chat.
