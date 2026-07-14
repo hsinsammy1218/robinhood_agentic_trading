@@ -1,10 +1,9 @@
 """Hard risk-rule enforcement.
 
 ``validate_trade`` runs every applicable rule and returns a :class:`ValidationResult` containing
-the per-rule outcomes (:class:`RiskCheck`) and any blocking :class:`Violation`. Exits to cash
-(SELL) are intentionally lenient: they may proceed even under a loss-limit breach or event
-blackout, because moving to cash reduces risk. New entries (BUY and the open leg of a FLIP) are
-held to the full rule set.
+the per-rule outcomes (:class:`RiskCheck`) and any blocking :class:`Violation`. Exits to cash (SELL) are intentionally lenient: they may proceed even under a loss-limit breach,
+event blackout, or a stale alert timestamp, because moving to cash reduces risk. New entries (BUY
+and the open leg of a FLIP) are held to the full rule set.
 
 When an ``AuditLogger`` and ``log_context`` are supplied, each rule outcome is written to
 ``risk_checks.jsonl`` and any rejection is written with its machine-readable reason.
@@ -57,6 +56,7 @@ def validate_trade(
     order_type: str = "limit",
     quantity: Optional[int] = None,
     limit_price: Optional[Decimal] = None,
+    stale_exempt: bool = False,
     logger=None,
     log_context: Optional[dict] = None,
 ) -> ValidationResult:
@@ -74,8 +74,7 @@ def validate_trade(
                 "passed": passed,
                 "detail": detail,
             }
-            if passed:
-                logger.log_risk_check(event)
+            logger.log_risk_check(event)
 
     # CASH / no-trade short-circuits: nothing to validate, nothing to place.
     if intent.action == Action.NO_TRADE:
@@ -118,8 +117,16 @@ def validate_trade(
             code="non_limit_order",
         )
 
-    # 3. Freshness (same US/Eastern day).
-    if is_fresh_alert(alert.timestamp_utc, now_utc):
+    # 3. Freshness (same US/Eastern day). Exits and owed FLIP buy legs are exempt so a
+    # delayed close or async rotation can still complete.
+    if is_exit or stale_exempt:
+        detail = (
+            "Exit exempt from stale-alert check."
+            if is_exit
+            else "Owed FLIP buy leg exempt from stale-alert check."
+        )
+        record("fresh_alert", True, detail)
+    elif is_fresh_alert(alert.timestamp_utc, now_utc):
         record("fresh_alert", True, "Alert is from the current trading day.")
     else:
         record(

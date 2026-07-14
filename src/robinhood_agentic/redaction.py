@@ -3,7 +3,8 @@
 Two layers of protection:
 
 1. Key-name matching - any dict key whose name looks like a secret or identifier is replaced.
-2. Value pattern matching - free-text values are scrubbed for emails and SSN-like patterns.
+2. Value pattern matching - free-text values are scrubbed for emails, SSN-like patterns, bearer
+   tokens, JWTs, and long opaque secrets.
 
 The goal is that tokens, API keys, session cookies, account numbers, and personal identifiers
 never reach disk, even when an upstream MCP payload is logged verbatim into ``raw_payload_redacted``.
@@ -40,9 +41,13 @@ _SECRET_KEY_FRAGMENTS = (
 _ACCOUNT_KEY_FRAGMENTS = (
     "account_number",
     "rhs_account_number",
+    "rhs_account",
     "account_id",
     "acct_number",
 )
+
+# Exact key names treated as account identifiers (avoids redacting account_value, etc.).
+_ACCOUNT_EXACT_KEYS = frozenset({"account", "acct", "rhs_account"})
 
 _PII_KEY_FRAGMENTS = (
     "ssn",
@@ -57,13 +62,18 @@ _PII_KEY_FRAGMENTS = (
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_BEARER_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{40,}\b")
 
 
 def _classify_key(key: str) -> str | None:
     lowered = key.lower()
     if any(frag in lowered for frag in _SECRET_KEY_FRAGMENTS):
         return REDACTED_SECRET
-    if any(frag in lowered for frag in _ACCOUNT_KEY_FRAGMENTS):
+    if lowered in _ACCOUNT_EXACT_KEYS or any(
+        frag in lowered for frag in _ACCOUNT_KEY_FRAGMENTS
+    ):
         return REDACTED_ACCOUNT
     if any(frag in lowered for frag in _PII_KEY_FRAGMENTS):
         return REDACTED_PII
@@ -71,6 +81,9 @@ def _classify_key(key: str) -> str | None:
 
 
 def _scrub_text(value: str) -> str:
+    value = _BEARER_RE.sub(REDACTED_SECRET, value)
+    value = _JWT_RE.sub(REDACTED_SECRET, value)
+    value = _LONG_TOKEN_RE.sub(REDACTED_SECRET, value)
     value = _EMAIL_RE.sub(REDACTED_PII, value)
     value = _SSN_RE.sub(REDACTED_PII, value)
     return value

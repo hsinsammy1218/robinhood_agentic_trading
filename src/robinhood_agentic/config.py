@@ -50,6 +50,12 @@ class Settings:
     log_dir: Path = Path("./logs")
     enable_real_mcp: bool = False
     enable_real_mcp_orders: bool = False
+    auto_approve: bool = False
+    poll_interval_seconds: int = 30
+    account_number: str = ""
+    mcp_url: str = "https://agent.robinhood.com/mcp/trading"
+    robinhood_mcp_authorization: str = ""
+    runner_state_path: Path = Path("./logs/runner_state.json")
     alerts_journal_path: Path = Path("../tqqq-sqqq-alerts/alerts_journal.csv")
     position_state_path: Path = Path("../tqqq-sqqq-alerts/position_state.json")
     min_confidence_to_trade: int = 62
@@ -70,6 +76,10 @@ class Settings:
     def is_live(self) -> bool:
         return self.environment == "live"
 
+    @property
+    def automation_enabled(self) -> bool:
+        return self.auto_approve and self.is_live and self.enable_real_mcp_orders
+
 
 def load_settings(env: dict[str, str] | None = None) -> Settings:
     """Build a :class:`Settings` from a mapping (defaults to ``os.environ``)."""
@@ -84,6 +94,12 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         log_dir=Path(source.get("LOG_DIR") or "./logs"),
         enable_real_mcp=_to_bool(source.get("ENABLE_REAL_MCP"), False),
         enable_real_mcp_orders=_to_bool(source.get("ENABLE_REAL_MCP_ORDERS"), False),
+        auto_approve=_to_bool(source.get("AUTO_APPROVE"), False),
+        poll_interval_seconds=_to_int(source.get("POLL_INTERVAL_SECONDS"), 30),
+        account_number=(source.get("ROBINHOOD_ACCOUNT_NUMBER") or "").strip(),
+        mcp_url=(source.get("ROBINHOOD_MCP_URL") or "https://agent.robinhood.com/mcp/trading").strip(),
+        robinhood_mcp_authorization=(source.get("ROBINHOOD_MCP_AUTHORIZATION") or "").strip(),
+        runner_state_path=Path(source.get("RUNNER_STATE_PATH") or "./logs/runner_state.json"),
         alerts_journal_path=Path(
             source.get("ALERTS_JOURNAL_PATH") or "../tqqq-sqqq-alerts/alerts_journal.csv"
         ),

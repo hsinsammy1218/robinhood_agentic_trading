@@ -1,0 +1,99 @@
+# Render Blueprint (Infrastructure-as-Code) for the TQQQ/SQQQ agentic trader.
+#
+# Architecture (Option A): a SINGLE Background Worker runs both the signal engine
+# (vendored as a git submodule under vendor/tqqq-sqqq-alerts) and this
+# broker-assistant, sharing one Persistent Disk for all durable state.
+#
+# Why a worker and not a cron job: Render cron jobs cannot attach a persistent
+# disk, and disks cannot be shared between services. A worker with a disk is the
+# only Render shape that preserves the append-only audit log and the
+# runner_state dedup fingerprint across deploys/restarts.
+#
+# Deploy: push to GitHub, then in Render: New > Blueprint, select this repo.
+# Fill in the `sync: false` secrets in the dashboard. Start in dry_run, watch a
+# full cycle, THEN flip the live latches (see the four TODO-LIVE keys below).
+services:
+  - type: worker
+    name: tqqq-agentic-trader
+    runtime: python
+    plan: starter            # paid tier; required for persistent disks
+    region: oregon
+    branch: main
+    autoDeploy: false        # avoid redeploying live trading infra on every push
+    buildCommand: |
+      git submodule update --init --recursive
+      pip install --upgrade pip
+      pip install -r requirements.txt
+      pip install -e .
+      pip install -r vendor/tqqq-sqqq-alerts/requirements.txt
+    startCommand: bash render_start.sh
+    disk:
+      name: trader-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: DATA_DIR
+        value: /var/data
+      - key: POLL_INTERVAL_SECONDS
+        value: "60"
+
+      # ---- Trading mode: START SAFE. Flip these four to go live only after a
+      #      full dry_run cycle looks correct in the logs. (TODO-LIVE) ----
+      - key: TRADING_ENV
+        value: dry_run                 # -> live
+      - key: ENABLE_REAL_MCP
+        value: "false"                 # -> true
+      - key: ENABLE_REAL_MCP_ORDERS
+        value: "false"                 # -> true
+      - key: AUTO_APPROVE
+        value: "false"                 # -> true (removes per-order human approval)
+
+      # ---- Shared state: BOTH bots point at the same disk-backed files ----
+      - key: ALERTS_JOURNAL_PATH       # broker-assistant reads
+        value: /var/data/alerts_journal.csv
+      - key: JOURNAL_CSV               # signal engine writes (same file)
+        value: /var/data/alerts_journal.csv
+      - key: POSITION_STATE_PATH       # broker-assistant reads
+        value: /var/data/position_state.json
+      - key: POSITION_STATE_JSON       # signal engine writes (same file)
+        value: /var/data/position_state.json
+      - key: LOG_DIR
+        value: /var/data/logs
+      - key: RUNNER_STATE_PATH
+        value: /var/data/logs/runner_state.json
+
+      # ---- Risk thresholds (mirror local defaults; override as needed) ----
+      - key: ALLOWED_SYMBOLS
+        value: TQQQ,SQQQ
+      - key: MIN_CONFIDENCE_TO_TRADE
+        value: "62"
+      - key: MAX_DAILY_LOSS_PCT
+        value: "0.02"
+      - key: MAX_WEEKLY_LOSS_PCT
+        value: "0.05"
+      - key: MAX_POSITION_PCT
+        value: "0.10"
+      - key: MIN_CASH_PCT
+        value: "0.20"
+      - key: MAX_RISK_PCT
+        value: "0.01"
+
+      # ---- Signal engine behavior ----
+      - key: DRY_RUN                   # signal engine: false = send Discord alerts
+        value: "true"
+
+      # ---- Secrets: set in the Render dashboard, NEVER commit these ----
+      - key: ROBINHOOD_ACCOUNT_NUMBER
+        sync: false
+      - key: ROBINHOOD_MCP_AUTHORIZATION
+        sync: false
+      - key: ROBINHOOD_MCP_URL
+        value: https://agent.robinhood.com/mcp/trading
+      - key: KLICKANALYTICS_CLI_API_KEY
+        sync: false
+      - key: DISCORD_WEBHOOK_URL
+        sync: false

@@ -10,6 +10,7 @@ string - cancels and never calls the broker.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -37,7 +38,7 @@ def format_approval_block(draft: OrderDraft) -> str:
     """Render the approval request exactly in the required format."""
 
     side_word = "Buy" if draft.side == Side.BUY else "Sell"
-    allocation_pct = (draft.allocation_pct * 100).quantize(__import__("decimal").Decimal("0.01"))
+    allocation_pct = (draft.allocation_pct * 100).quantize(Decimal("0.01"))
     stop = f"${draft.stop_loss}" if draft.stop_loss is not None else "n/a"
     take = f"${draft.take_profit}" if draft.take_profit is not None else "n/a"
     return (
@@ -108,12 +109,13 @@ class ApprovalGate:
         """Resolve the pending order. Only an exact ``APPROVE`` executes."""
 
         draft = self._pending
-        approved = isinstance(token, str) and token.strip() == APPROVE_TOKEN
-        status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+        token_approved = isinstance(token, str) and token.strip() == APPROVE_TOKEN
+        can_execute = token_approved and draft is not None
+        status = ApprovalStatus.APPROVED if can_execute else ApprovalStatus.REJECTED
 
         result = None
         executed = False
-        if approved and draft is not None:
+        if can_execute:
             result = self._on_approve(draft)
             executed = True
 

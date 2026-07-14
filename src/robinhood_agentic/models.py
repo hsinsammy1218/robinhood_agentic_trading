@@ -186,6 +186,7 @@ class OrderDraft:
     confidence: int
     regime: str
     reason: str
+    order_type: str = "limit"
 
     @property
     def notional(self) -> Decimal:

@@ -114,6 +114,7 @@ class Executor:
         stop_loss: Optional[Decimal] = None,
         take_profit: Optional[Decimal] = None,
         reason: Optional[str] = None,
+        log_prepared: bool = True,
     ) -> OrderDraft:
         notional = Decimal(limit_price) * Decimal(quantity)
         allocation_pct = (
@@ -133,39 +134,65 @@ class Executor:
             regime=alert.regime,
             reason=reason or (alert.notes or alert.qqq_trend_reason),
         )
-        event = self.log_context(signal_id, alert=alert, portfolio=portfolio)
-        event.update(
-            {
-                "ticker": draft.symbol,
-                "action": draft.side.value,
-                "limit_price": draft.limit_price,
-                "stop_loss": draft.stop_loss,
-                "take_profit": draft.take_profit,
-                "allocation_pct": draft.allocation_pct,
-                "raw_payload_redacted": {"quantity": draft.quantity, "notional": notional},
-            }
-        )
-        self.logger.log_order_prepared(event)
+        if log_prepared:
+            event = self.log_context(signal_id, alert=alert, portfolio=portfolio)
+            event.update(
+                {
+                    "ticker": draft.symbol,
+                    "action": draft.side.value,
+                    "limit_price": draft.limit_price,
+                    "stop_loss": draft.stop_loss,
+                    "take_profit": draft.take_profit,
+                    "allocation_pct": draft.allocation_pct,
+                    "raw_payload_redacted": {"quantity": draft.quantity, "notional": notional},
+                }
+            )
+            self.logger.log_order_prepared(event)
         return draft
 
     # -- step 3: approval gate --------------------------------------------------
 
-    def make_gate(self, draft: OrderDraft, *, signal_id: str) -> ApprovalGate:
+    def make_gate(
+        self,
+        draft: OrderDraft,
+        *,
+        signal_id: str,
+        validation_result: ValidationResult,
+    ) -> ApprovalGate:
         return ApprovalGate(
-            on_approve=lambda d: self.submit_order(draft=d, signal_id=signal_id),
+            on_approve=lambda d: self.submit_order(
+                draft=d,
+                signal_id=signal_id,
+                validation_result=validation_result,
+            ),
             logger=self.logger,
             log_context=self.log_context(signal_id),
         )
 
     # -- step 4: submit ---------------------------------------------------------
 
-    def submit_order(self, *, draft: OrderDraft, signal_id: str) -> OrderResult:
+    def submit_order(
+        self,
+        *,
+        draft: OrderDraft,
+        signal_id: str,
+        validation_result: ValidationResult,
+    ) -> OrderResult:
+        if not validation_result.ok:
+            raise OrderRejectedError(
+                f"Order failed risk validation: {validation_result.rejection_reason}"
+            )
+
+        if draft.order_type != "limit":
+            raise NonLimitOrderError(
+                f"Order type {draft.order_type!r} is not allowed; limit orders only."
+            )
+
         # Live trading requires a healthy audit trail.
         if self.settings.is_live:
             self.logger.assert_logging_healthy()
 
-        # Limit orders only - belt and suspenders.
-        order_type = "limit"
+        order_type = draft.order_type
 
         ctx = self.log_context(signal_id)
         ctx.update(

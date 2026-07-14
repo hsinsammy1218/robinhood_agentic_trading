@@ -92,3 +92,12 @@ def test_place_not_called_without_confirmation(mock_broker):
     gate.submit(_draft())
     # No confirm call at all.
     assert mock_broker.call_count("place_equity_order") == 0
+
+
+def test_approve_without_pending_draft_does_not_execute():
+    calls = []
+    gate = ApprovalGate(on_approve=lambda d: calls.append(d))
+    outcome = gate.confirm("APPROVE")
+    assert not outcome.executed
+    assert outcome.status == ApprovalStatus.REJECTED
+    assert calls == []

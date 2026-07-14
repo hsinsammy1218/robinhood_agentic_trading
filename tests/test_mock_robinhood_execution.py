@@ -11,12 +11,14 @@ from robinhood_agentic.audit_logger import AuditLogger
 from robinhood_agentic.broker.mcp import McpBrokerClient, RealMcpDisabledError
 from robinhood_agentic.broker.mock import MockRobinhoodClient
 from robinhood_agentic.config import load_settings
-from robinhood_agentic.executor import Executor
+from robinhood_agentic.executor import Executor, OrderRejectedError, NonLimitOrderError
 from robinhood_agentic.models import (
+    Action,
     PortfolioSnapshot,
     Position,
     Quote,
     Side,
+    TradeIntent,
 )
 from robinhood_agentic.risk import validate_trade
 from robinhood_agentic.signals import parse_alert_row, to_trade_intent
@@ -51,7 +53,7 @@ def test_full_buy_flow_writes_full_audit_trail(executor, buy_alert, settings, po
         alert=buy_alert, symbol="TQQQ", side=Side.BUY,
         quantity=qty, limit_price=limit_price, portfolio=portfolio, signal_id=signal_id,
     )
-    gate = executor.make_gate(draft, signal_id=signal_id)
+    gate = executor.make_gate(draft, signal_id=signal_id, validation_result=result)
     block = gate.submit(draft)
     assert "Approval required:" in block
 
@@ -103,12 +105,20 @@ def test_flip_runs_two_approved_legs(journal_rows, settings, now_utc, tmp_path):
 
     signal_id = executor.ingest_signal(alert)
 
+    sell_intent = TradeIntent(action=Action.CLOSE_POSITION, symbol="TQQQ")
+    sell_result = validate_trade(
+        sell_intent, alert, portfolio,
+        settings=settings, now_utc=now_utc,
+        positions=[Position("TQQQ", Decimal("12"), average_buy_price=Decimal("70"))],
+    )
+    assert sell_result.ok, [v.code for v in sell_result.violations]
+
     # Leg 1: sell the held TQQQ.
     sell_draft = executor.build_draft(
         alert=alert, symbol="TQQQ", side=Side.SELL,
         quantity=12, limit_price=Decimal("71.95"), portfolio=portfolio, signal_id=signal_id,
     )
-    sell_gate = executor.make_gate(sell_draft, signal_id=signal_id)
+    sell_gate = executor.make_gate(sell_draft, signal_id=signal_id, validation_result=sell_result)
     sell_gate.submit(sell_draft)
     sell_outcome = sell_gate.confirm("APPROVE")
     assert sell_outcome.executed
@@ -122,11 +132,18 @@ def test_flip_runs_two_approved_legs(journal_rows, settings, now_utc, tmp_path):
         stop_price=alert.stop_loss,
     )
     assert buy_qty >= 1
+    buy_intent = TradeIntent(action=Action.OPEN_LONG, symbol="SQQQ")
+    buy_result = validate_trade(
+        buy_intent, alert, refreshed,
+        settings=settings, now_utc=now_utc, positions=[],
+        quantity=buy_qty, limit_price=Decimal("20.20"),
+    )
+    assert buy_result.ok, [v.code for v in buy_result.violations]
     buy_draft = executor.build_draft(
         alert=alert, symbol="SQQQ", side=Side.BUY,
         quantity=buy_qty, limit_price=Decimal("20.20"), portfolio=refreshed, signal_id=signal_id,
     )
-    buy_gate = executor.make_gate(buy_draft, signal_id=signal_id)
+    buy_gate = executor.make_gate(buy_draft, signal_id=signal_id, validation_result=buy_result)
     buy_gate.submit(buy_draft)
     buy_outcome = buy_gate.confirm("APPROVE")
     assert buy_outcome.executed
@@ -134,7 +151,6 @@ def test_flip_runs_two_approved_legs(journal_rows, settings, now_utc, tmp_path):
     assert broker.call_count("place_equity_order") == 2
     approvals = read_jsonl(tmp_path / "logs" / "approvals.jsonl")
     # Two request/response pairs.
-    assert approvals.count({}) == 0
     assert sum(1 for e in approvals if e["event_type"] == "approval_request") == 2
     assert sum(1 for e in approvals if e["event_type"] == "approval_response") == 2
 
@@ -146,7 +162,12 @@ def test_flip_runs_two_approved_legs(journal_rows, settings, now_utc, tmp_path):
 
 
 def test_mcp_place_blocked_by_default():
-    client = McpBrokerClient(load_settings({}))
+    from robinhood_agentic.broker.mcp_transport import CallableMcpTransport
+
+    client = McpBrokerClient(
+        load_settings({}),
+        transport=CallableMcpTransport(lambda _n, _a: {}),
+    )
     with pytest.raises(RealMcpDisabledError):
         client.place_equity_order(
             account_number="x", symbol="TQQQ", side=Side.BUY,
@@ -155,7 +176,12 @@ def test_mcp_place_blocked_by_default():
 
 
 def test_mcp_place_blocked_when_only_read_enabled():
-    client = McpBrokerClient(load_settings({"ENABLE_REAL_MCP": "true"}))
+    from robinhood_agentic.broker.mcp_transport import CallableMcpTransport
+
+    client = McpBrokerClient(
+        load_settings({"ENABLE_REAL_MCP": "true"}),
+        transport=CallableMcpTransport(lambda _n, _a: {}),
+    )
     with pytest.raises(RealMcpDisabledError):
         client.place_equity_order(
             account_number="x", symbol="TQQQ", side=Side.BUY,
@@ -164,6 +190,46 @@ def test_mcp_place_blocked_when_only_read_enabled():
 
 
 def test_mcp_read_blocked_by_default():
-    client = McpBrokerClient(load_settings({}))
+    from robinhood_agentic.broker.mcp_transport import CallableMcpTransport
+
+    client = McpBrokerClient(
+        load_settings({}),
+        transport=CallableMcpTransport(lambda _n, _a: {}),
+    )
     with pytest.raises(RealMcpDisabledError):
         client.get_portfolio("x")
+
+
+def test_rejected_validation_blocks_submit(executor, buy_alert, settings, portfolio, now_utc):
+    signal_id = executor.ingest_signal(buy_alert)
+    intent = to_trade_intent(buy_alert)
+    failed = validate_trade(
+        intent, buy_alert, portfolio,
+        settings=settings, now_utc=now_utc,
+        daily_pnl_pct=Decimal("-0.05"),
+    )
+    assert not failed.ok
+
+    draft = executor.build_draft(
+        alert=buy_alert, symbol="TQQQ", side=Side.BUY,
+        quantity=10, limit_price=Decimal("72"), portfolio=portfolio, signal_id=signal_id,
+    )
+    with pytest.raises(OrderRejectedError):
+        executor.submit_order(draft=draft, signal_id=signal_id, validation_result=failed)
+    assert executor.broker.call_count("place_equity_order") == 0
+
+
+def test_non_limit_draft_blocked_at_submit(executor, buy_alert, portfolio):
+    from robinhood_agentic.models import OrderDraft, Signal, ValidationResult
+
+    draft = OrderDraft(
+        symbol="TQQQ", side=Side.BUY, quantity=10, limit_price=Decimal("72"),
+        stop_loss=Decimal("66"), take_profit=Decimal("82"),
+        account_value=Decimal("10000"), allocation_pct=Decimal("0.072"),
+        signal=Signal.BUY, confidence=88, regime="trend_up", reason="x",
+        order_type="market",
+    )
+    passed = ValidationResult(ok=True, checks=[], violations=[])
+    with pytest.raises(NonLimitOrderError):
+        executor.submit_order(draft=draft, signal_id="sig-1", validation_result=passed)
+    assert executor.broker.call_count("place_equity_order") == 0

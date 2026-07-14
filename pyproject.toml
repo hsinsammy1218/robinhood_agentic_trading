@@ -9,6 +9,9 @@ description = "Broker-assistant and risk-check layer for the tqqq-sqqq-alerts si
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+robinhood-agentic = "robinhood_agentic.runner:main"
+
 [project.optional-dependencies]
 test = ["pytest>=8.0"]
 

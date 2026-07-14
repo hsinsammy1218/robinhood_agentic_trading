@@ -18,7 +18,7 @@ from robinhood_agentic.audit_logger import (
 )
 from robinhood_agentic.config import load_settings
 from robinhood_agentic.executor import Executor
-from robinhood_agentic.models import OrderDraft, Side, Signal
+from robinhood_agentic.models import OrderDraft, Side, Signal, ValidationResult
 from conftest import read_jsonl
 
 
@@ -70,6 +70,23 @@ def test_sensitive_data_redacted(tmp_path):
     assert "123456789" not in blob
 
 
+def test_redaction_scrubs_bearer_and_account_keys(tmp_path):
+    logger = _logger(tmp_path)
+    logger.log_order_result(
+        {
+            "order_id": "abc",
+            "raw_payload_redacted": {
+                "account": "9876543210",
+                "note": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            },
+        }
+    )
+    payload = read_jsonl(tmp_path / "logs" / ORDERS_LOG)[0]["raw_payload_redacted"]
+    assert payload["account"] == "[REDACTED_ACCOUNT]"
+    assert "Bearer" not in payload["note"]
+    assert "eyJhbGciOiJIUzI1NiJ9" not in payload["note"]
+
+
 def test_append_only_behavior(tmp_path):
     logger = _logger(tmp_path)
     logger.log_signal({"ticker": "TQQQ"})
@@ -87,6 +104,24 @@ def test_rejected_trade_logging(tmp_path):
     line = read_jsonl(tmp_path / "logs" / RISK_CHECKS_LOG)[0]
     assert line["event_type"] == "rejection"
     assert line["rejection_reason"] == "confidence_below_threshold"
+
+
+def test_failing_risk_check_logged(journal_rows, settings, portfolio, now_utc, tmp_path):
+    from robinhood_agentic.risk import validate_trade
+    from robinhood_agentic.signals import parse_alert_row, to_trade_intent
+
+    logger = _logger(tmp_path)
+    alert = parse_alert_row(journal_rows["buy_tqqq_low_confidence"])
+    intent = to_trade_intent(alert)
+    validate_trade(
+        intent, alert, portfolio,
+        settings=settings, now_utc=now_utc,
+        logger=logger, log_context={"signal_id": "sig-1"},
+    )
+    checks = read_jsonl(tmp_path / "logs" / RISK_CHECKS_LOG)
+    failed = [e for e in checks if e["event_type"] == "risk_check" and not e["raw_payload_redacted"]["passed"]]
+    assert failed, "expected at least one failing risk_check event"
+    assert any(e["raw_payload_redacted"]["check"] == "confidence_threshold" for e in failed)
 
 
 def test_approval_logging(tmp_path):
@@ -158,6 +193,7 @@ def test_logging_failure_blocks_live_submit(tmp_path, monkeypatch, mock_broker):
         account_value=Decimal("10000"), allocation_pct=Decimal("0.072"),
         signal=Signal.BUY, confidence=88, regime="trend_up", reason="x",
     )
+    passed = ValidationResult(ok=True, checks=[], violations=[])
     with pytest.raises(LoggingUnavailableError):
-        executor.submit_order(draft=draft, signal_id="sig-1")
+        executor.submit_order(draft=draft, signal_id="sig-1", validation_result=passed)
     assert mock_broker.call_count("place_equity_order") == 0

@@ -113,6 +113,35 @@ def test_reject_stale_alert(journal_rows, settings, portfolio):
     assert "stale_alert" in _codes(result)
 
 
+def test_stale_sell_exit_allowed(journal_rows, settings, portfolio):
+    alert = parse_alert_row(journal_rows["sell_tqqq"])
+    intent = to_trade_intent(alert)
+    next_day = datetime(2026, 7, 1, 20, 0, 0, tzinfo=timezone.utc)
+    result = validate_trade(
+        intent, alert, portfolio, settings=settings, now_utc=next_day,
+        positions=[Position("TQQQ", Decimal("10"))],
+    )
+    assert result.ok, [v.code for v in result.violations]
+
+
+def test_stale_flip_buy_exempt(journal_rows, settings, portfolio):
+    alert = parse_alert_row(journal_rows["flip_to_sqqq"])
+    intent = TradeIntent(action=Action.OPEN_LONG, symbol="SQQQ")
+    next_day = datetime(2026, 7, 1, 20, 0, 0, tzinfo=timezone.utc)
+    result = validate_trade(
+        intent,
+        alert,
+        portfolio,
+        settings=settings,
+        now_utc=next_day,
+        stale_exempt=True,
+        quantity=10,
+        limit_price=Decimal("20.20"),
+    )
+    assert result.ok, [v.code for v in result.violations]
+    assert "stale_alert" not in _codes(result)
+
+
 def test_golden_path_passes(journal_rows, settings, portfolio, now_utc):
     alert = parse_alert_row(journal_rows["buy_tqqq"])
     intent = to_trade_intent(alert)

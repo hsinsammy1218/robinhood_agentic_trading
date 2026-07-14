@@ -1,0 +1,3 @@
+[submodule "vendor/tqqq-sqqq-alerts"]
+	path = vendor/tqqq-sqqq-alerts
+	url = https://github.com/hsinsammy1218/tqqq_sqqq_alerts.git
