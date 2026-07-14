@@ -10,8 +10,9 @@
 # runner_state dedup fingerprint across deploys/restarts.
 #
 # Deploy: push to GitHub, then in Render: New > Blueprint, select this repo.
-# Fill in the `sync: false` secrets in the dashboard. Start in dry_run, watch a
-# full cycle, THEN flip the live latches (see the four TODO-LIVE keys below).
+# Fill in the `sync: false` secrets in the dashboard before deploying.
+# Live trading is enabled below — run scripts/robinhood_mcp_login.py locally
+# to obtain ROBINHOOD_MCP_AUTHORIZATION for Render.
 services:
   - type: worker
     name: tqqq-agentic-trader
@@ -20,12 +21,7 @@ services:
     region: oregon
     branch: main
     autoDeploy: false        # avoid redeploying live trading infra on every push
-    buildCommand: |
-      git submodule update --init --recursive
-      pip install --upgrade pip
-      pip install -r requirements.txt
-      pip install -e .
-      pip install -r vendor/tqqq-sqqq-alerts/requirements.txt
+    buildCommand: bash render_build.sh
     startCommand: bash render_start.sh
     disk:
       name: trader-data
@@ -41,16 +37,15 @@ services:
       - key: POLL_INTERVAL_SECONDS
         value: "60"
 
-      # ---- Trading mode: START SAFE. Flip these four to go live only after a
-      #      full dry_run cycle looks correct in the logs. (TODO-LIVE) ----
+      # ---- Trading mode: LIVE (real orders via Robinhood MCP) ----
       - key: TRADING_ENV
-        value: dry_run                 # -> live
+        value: live
       - key: ENABLE_REAL_MCP
-        value: "false"                 # -> true
+        value: "true"
       - key: ENABLE_REAL_MCP_ORDERS
-        value: "false"                 # -> true
+        value: "true"
       - key: AUTO_APPROVE
-        value: "false"                 # -> true (removes per-order human approval)
+        value: "true"
 
       # ---- Shared state: BOTH bots point at the same disk-backed files ----
       - key: ALERTS_JOURNAL_PATH       # broker-assistant reads
@@ -63,6 +58,8 @@ services:
         value: /var/data/position_state.json
       - key: LOG_DIR
         value: /var/data/logs
+      - key: LOG_BACKEND
+        value: dual
       - key: RUNNER_STATE_PATH
         value: /var/data/logs/runner_state.json
 
@@ -84,7 +81,7 @@ services:
 
       # ---- Signal engine behavior ----
       - key: DRY_RUN                   # signal engine: false = send Discord alerts
-        value: "true"
+        value: "false"
 
       # ---- Secrets: set in the Render dashboard, NEVER commit these ----
       - key: ROBINHOOD_ACCOUNT_NUMBER
@@ -96,4 +93,8 @@ services:
       - key: KLICKANALYTICS_CLI_API_KEY
         sync: false
       - key: DISCORD_WEBHOOK_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
