@@ -53,6 +53,8 @@ class ParsedAlert:
     bear_score: float
     regime: str
     qqq_trend_reason: str
+    # Journal stop/TP are signal-engine QQQ reference levels, not executable
+    # TQQQ/SQQQ protective prices. Do not pass these into ETF share sizing.
     stop_loss: Optional[Decimal]
     take_profit: Optional[Decimal]
     stretch_take_profit: Optional[Decimal]
@@ -61,6 +63,18 @@ class ParsedAlert:
     max_hold_date: str
     notes: str
     signal_quality: str = ""
+
+    @property
+    def signal_stop_price(self) -> Optional[Decimal]:
+        """QQQ-denominated signal stop; not an ETF executable stop."""
+
+        return self.stop_loss
+
+    @property
+    def signal_take_profit_price(self) -> Optional[Decimal]:
+        """QQQ-denominated signal take-profit; not an ETF executable target."""
+
+        return self.take_profit
 
     @property
     def is_actionable(self) -> bool:
@@ -213,3 +227,5 @@ class OrderResult:
     limit_price: Decimal
     state: str
     raw: dict = field(default_factory=dict)
+    filled_quantity: int = 0
+    ref_id: str = ""

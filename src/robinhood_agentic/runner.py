@@ -29,7 +29,7 @@ from .audit_logger import create_audit_logger
 from .broker.factory import create_broker
 from .config import Settings, load_settings
 from .executor import Executor
-from .freshness import EASTERN
+from .freshness import EASTERN, is_fresh_alert
 from .models import (
     Action,
     ParsedAlert,
@@ -38,13 +38,24 @@ from .models import (
     Quote,
     Side,
     TradeIntent,
-    ValidationResult,
 )
+from .order_state import (
+    AmbiguousOrderSubmitError,
+    ExecutionLeg,
+    InFlightOrder,
+    LegOutcome,
+    OrderPhase,
+    execution_key,
+    normalize_order_state,
+    stable_ref_id,
+    utc_now_iso,
+)
+from .persistence import StateIntegrityError, atomic_write_json, load_json_object
 from .position_state import load_position_state, reconcile
 from .risk import validate_trade
 from .run_context import RunContext
 from .signals import parse_alert_row, read_journal_rows, to_trade_intent
-from .sizing import compute_share_quantity
+from .sizing import InvalidStopError, compute_share_quantity
 
 EASTERN_TZ = EASTERN
 
@@ -73,6 +84,9 @@ class RunnerState:
     pending_flip_signal_id: str = ""
     pending_flip_attempts: int = 0
     pending_flip_row: Optional[dict] = None
+    pending_flip_close_filled: bool = False
+    pending_flip_close_order_id: str = ""
+    in_flight: Optional[InFlightOrder] = None
 
 
 def _eastern_date(now_utc: datetime) -> str:
@@ -141,10 +155,20 @@ def _load_journal_rows(path: Path) -> list[dict]:
 
 
 def load_runner_state(path: Path) -> RunnerState:
-    if not path.exists():
+    data = load_json_object(path)
+    if data is None:
         return RunnerState()
-    data = json.loads(path.read_text(encoding="utf-8"))
     pending_row = data.get("pending_flip_row")
+    raw_in_flight = data.get("in_flight")
+    in_flight = None
+    if isinstance(raw_in_flight, dict) and raw_in_flight.get("ref_id"):
+        in_flight = InFlightOrder.from_dict(raw_in_flight)
+    pending_buy = str(data.get("pending_flip_buy_symbol") or "")
+    close_filled_raw = data.get("pending_flip_close_filled")
+    if close_filled_raw is None:
+        close_filled = bool(pending_buy)
+    else:
+        close_filled = bool(close_filled_raw)
     return RunnerState(
         last_fingerprint=str(data.get("last_fingerprint") or ""),
         last_processed_count=int(data.get("last_processed_count") or 0),
@@ -152,33 +176,34 @@ def load_runner_state(path: Path) -> RunnerState:
         last_trade_date_et=str(data.get("last_trade_date_et") or ""),
         inflight_fingerprint=str(data.get("inflight_fingerprint") or ""),
         inflight_signal_id=str(data.get("inflight_signal_id") or ""),
-        pending_flip_buy_symbol=str(data.get("pending_flip_buy_symbol") or ""),
+        pending_flip_buy_symbol=pending_buy,
         pending_flip_signal_id=str(data.get("pending_flip_signal_id") or ""),
         pending_flip_attempts=int(data.get("pending_flip_attempts") or 0),
         pending_flip_row=pending_row if isinstance(pending_row, dict) else None,
+        pending_flip_close_filled=close_filled,
+        pending_flip_close_order_id=str(data.get("pending_flip_close_order_id") or ""),
+        in_flight=in_flight,
     )
 
 
 def save_runner_state(path: Path, state: RunnerState) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "last_fingerprint": state.last_fingerprint,
-                "last_processed_count": state.last_processed_count,
-                "trades_opened_today": state.trades_opened_today,
-                "last_trade_date_et": state.last_trade_date_et,
-                "inflight_fingerprint": state.inflight_fingerprint,
-                "inflight_signal_id": state.inflight_signal_id,
-                "pending_flip_buy_symbol": state.pending_flip_buy_symbol,
-                "pending_flip_signal_id": state.pending_flip_signal_id,
-                "pending_flip_attempts": state.pending_flip_attempts,
-                "pending_flip_row": state.pending_flip_row,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    atomic_write_json(
+        path,
+        {
+            "last_fingerprint": state.last_fingerprint,
+            "last_processed_count": state.last_processed_count,
+            "trades_opened_today": state.trades_opened_today,
+            "last_trade_date_et": state.last_trade_date_et,
+            "inflight_fingerprint": state.inflight_fingerprint,
+            "inflight_signal_id": state.inflight_signal_id,
+            "pending_flip_buy_symbol": state.pending_flip_buy_symbol,
+            "pending_flip_signal_id": state.pending_flip_signal_id,
+            "pending_flip_attempts": state.pending_flip_attempts,
+            "pending_flip_row": state.pending_flip_row,
+            "pending_flip_close_filled": state.pending_flip_close_filled,
+            "pending_flip_close_order_id": state.pending_flip_close_order_id,
+            "in_flight": state.in_flight.to_dict() if state.in_flight else None,
+        },
     )
 
 
@@ -227,6 +252,10 @@ class TradingSession:
     account_number: str
     state: RunnerState
     now_utc: datetime
+    state_path: Path
+
+    def persist(self) -> None:
+        save_runner_state(self.state_path, self.state)
 
     def refresh_daily_counter(self) -> None:
         today = _eastern_date(self.now_utc)
@@ -258,7 +287,13 @@ class TradingSession:
         is_new_entry: bool,
         stale_exempt: bool = False,
         log_prepared: bool = True,
-    ) -> bool:
+        require_executable_stop: bool = False,
+        fingerprint: str = "",
+        row_index: Optional[int] = None,
+        row: Optional[dict] = None,
+        leg: ExecutionLeg = ExecutionLeg.BUY,
+        flip_buy_symbol: str = "",
+    ) -> LegOutcome:
         log_ctx = self.executor.log_context(signal_id, alert=alert, portfolio=portfolio)
         result = validate_trade(
             intent,
@@ -274,9 +309,11 @@ class TradingSession:
             trades_opened_today=self.state.trades_opened_today,
             daily_pnl_pct=daily_pnl_pct,
             weekly_pnl_pct=weekly_pnl_pct,
-            quantity=quantity,
-            limit_price=limit_price,
+            quantity=quantity if quantity >= 1 else None,
+            limit_price=limit_price if quantity >= 1 else None,
             stale_exempt=stale_exempt,
+            require_executable_stop=require_executable_stop,
+            executable_stop=None,
             logger=self.executor.logger,
             log_context=log_ctx,
         )
@@ -286,7 +323,10 @@ class TradingSession:
                 f"{result.rejection_reason}",
                 file=sys.stderr,
             )
-            return False
+            return LegOutcome.REJECTED
+        if quantity < 1:
+            print(f"[runner] Sized quantity is 0 for {symbol}; skipping.", file=sys.stderr)
+            return LegOutcome.REJECTED
 
         draft = self.executor.build_draft(
             alert=alert,
@@ -299,21 +339,122 @@ class TradingSession:
             log_prepared=log_prepared,
         )
 
-        if self.settings.auto_approve:
-            self.executor.submit_order(
+        if not self.settings.auto_approve:
+            block = format_approval_block(draft)
+            print(block)
+            print("[runner] AUTO_APPROVE is false; order prepared but not submitted.", file=sys.stderr)
+            return LegOutcome.REJECTED
+
+        key = execution_key(signal_id=signal_id, leg=leg, symbol=symbol)
+        ref = stable_ref_id(key)
+        existing = self.state.in_flight
+        if existing is not None:
+            print(
+                f"[runner] In-flight order {existing.ref_id} exists; not placing another.",
+                file=sys.stderr,
+            )
+            if existing.ref_id == ref:
+                return LegOutcome.WORKING if existing.submit_attempted else LegOutcome.AMBIGUOUS
+            return LegOutcome.RECONCILIATION_REQUIRED
+
+        inflight = InFlightOrder(
+            signal_id=signal_id,
+            execution_key=key,
+            ref_id=ref,
+            symbol=symbol.upper(),
+            side=side.value,
+            quantity=quantity,
+            limit_price=str(limit_price),
+            leg=leg.value,
+            fingerprint=fingerprint,
+            is_new_entry=is_new_entry,
+            submit_attempted=False,
+            row_index=row_index,
+            flip_buy_symbol=flip_buy_symbol,
+            row=dict(row) if row else None,
+            submitted_at=utc_now_iso(),
+        )
+        self.state.in_flight = inflight
+        self.persist()
+
+        inflight.submit_attempted = True
+        self.persist()
+        try:
+            order = self.executor.submit_order(
                 draft=draft,
                 signal_id=signal_id,
                 validation_result=result,
+                ref_id=ref,
+                execution_key=key,
             )
+        except AmbiguousOrderSubmitError as exc:
+            inflight.broker_state = "submit_ambiguous"
+            inflight.phase = OrderPhase.NON_TERMINAL.value
+            inflight.extra["ambiguous_reason"] = str(exc)
+            self.persist()
+            print(
+                f"[runner] Ambiguous submit for {side.value} {symbol} ref_id={ref}; "
+                "will reconcile, will not resubmit.",
+                file=sys.stderr,
+            )
+            return LegOutcome.AMBIGUOUS
+        except Exception:
+            # Definite local refusal (latches, validation, logging). Order was not accepted.
+            self.state.in_flight = None
+            self.persist()
+            raise
+
+        inflight.broker_order_id = order.order_id
+        inflight.broker_state = order.state
+        inflight.filled_quantity = int(order.filled_quantity or 0)
+        phase = normalize_order_state(order.state)
+        inflight.phase = phase.value
+        if phase == OrderPhase.FILLED and inflight.filled_quantity <= 0:
+            inflight.filled_quantity = inflight.quantity
+
+        if phase == OrderPhase.FILLED:
+            if inflight.filled_quantity < inflight.quantity:
+                inflight.broker_state = "partially_filled"
+                inflight.phase = OrderPhase.NON_TERMINAL.value
+                self.persist()
+                print(
+                    f"[runner] Partial fill {inflight.filled_quantity}/{inflight.quantity} "
+                    f"{symbol}; reconciliation required, not treating as complete.",
+                    file=sys.stderr,
+                )
+                return LegOutcome.RECONCILIATION_REQUIRED
             if is_new_entry:
                 self.state.trades_opened_today += 1
-            print(f"[runner] Executed {side.value} {quantity} {symbol} @ ${limit_price}")
-            return True
+            self.state.in_flight = None
+            self.persist()
+            print(f"[runner] Filled {side.value} {quantity} {symbol} @ ${limit_price}")
+            return LegOutcome.FILLED
 
-        block = format_approval_block(draft)
-        print(block)
-        print("[runner] AUTO_APPROVE is false; order prepared but not submitted.", file=sys.stderr)
-        return False
+        if phase == OrderPhase.TERMINAL_FAILURE:
+            self.persist()
+            print(
+                f"[runner] Order {order.state} for {side.value} {symbol}; not retrying.",
+                file=sys.stderr,
+            )
+            return LegOutcome.FAILED
+
+        if phase == OrderPhase.UNKNOWN:
+            inflight.broker_state = order.state or "unknown"
+            inflight.extra["reason"] = "unknown_broker_state"
+            self.persist()
+            print(
+                f"[runner] Unknown broker state {order.state!r} for {symbol}; "
+                "failing closed.",
+                file=sys.stderr,
+            )
+            return LegOutcome.RECONCILIATION_REQUIRED
+
+        self.persist()
+        print(
+            f"[runner] {side.value} {quantity} {symbol} is {order.state} "
+            f"(not filled); holding in-flight ref_id={ref}."
+        )
+        return LegOutcome.WORKING
 
 
 class AssistantRunner:
@@ -339,15 +480,21 @@ class AssistantRunner:
             account_number=self.executor.account_number,
             state=self.state,
             now_utc=now_utc,
+            state_path=self.settings.runner_state_path,
         )
         session.refresh_daily_counter()
         return session
+
+    def _persist(self) -> None:
+        save_runner_state(self.settings.runner_state_path, self.state)
 
     def _clear_pending_flip(self) -> None:
         self.state.pending_flip_buy_symbol = ""
         self.state.pending_flip_signal_id = ""
         self.state.pending_flip_attempts = 0
         self.state.pending_flip_row = None
+        self.state.pending_flip_close_filled = False
+        self.state.pending_flip_close_order_id = ""
 
     def _record_pending_flip(
         self,
@@ -355,12 +502,19 @@ class AssistantRunner:
         buy_symbol: str,
         signal_id: str,
         row: dict,
+        close_order_id: str = "",
     ) -> None:
         self.state.pending_flip_buy_symbol = buy_symbol
         self.state.pending_flip_signal_id = signal_id
         self.state.pending_flip_attempts = 0
         self.state.pending_flip_row = dict(row)
-        save_runner_state(self.settings.runner_state_path, self.state)
+        self.state.pending_flip_close_filled = True
+        if close_order_id:
+            self.state.pending_flip_close_order_id = close_order_id
+        self._persist()
+
+    def _flip_close_was_filled(self) -> bool:
+        return bool(self.state.pending_flip_close_filled and self.state.pending_flip_buy_symbol)
 
     def process_row(
         self,
@@ -392,7 +546,7 @@ class AssistantRunner:
             )
             self.state.inflight_fingerprint = fingerprint
             self.state.inflight_signal_id = signal_id
-            save_runner_state(self.settings.runner_state_path, self.state)
+            self._persist()
         session = self._new_session(now_utc)
 
         handled = self._dispatch_alert(
@@ -402,6 +556,8 @@ class AssistantRunner:
             signal_id,
             row,
             log_prepared=not is_retry,
+            fingerprint=fingerprint,
+            row_index=row_index,
         )
         if handled:
             self.state.last_fingerprint = fingerprint
@@ -409,7 +565,7 @@ class AssistantRunner:
                 self.state.last_processed_count = row_index + 1
             self.state.inflight_fingerprint = ""
             self.state.inflight_signal_id = ""
-            save_runner_state(self.settings.runner_state_path, self.state)
+            self._persist()
         return handled
 
     def _dispatch_alert(
@@ -421,29 +577,66 @@ class AssistantRunner:
         row: dict,
         *,
         log_prepared: bool = True,
+        fingerprint: str = "",
+        row_index: Optional[int] = None,
     ) -> bool:
         if intent.action == Action.NO_TRADE:
             print(f"[runner] CASH signal at {alert.timestamp_utc}; no orders.")
             return True
 
         if intent.action == Action.CLOSE_POSITION:
-            return self._process_sell(
-                session, alert, intent, signal_id, log_prepared=log_prepared
+            outcome = self._process_sell(
+                session,
+                alert,
+                intent,
+                signal_id,
+                log_prepared=log_prepared,
+                fingerprint=fingerprint,
+                row_index=row_index,
+                row=row,
+                leg=ExecutionLeg.SELL,
             )
+            return outcome == LegOutcome.FILLED
 
         if intent.action == Action.OPEN_LONG:
-            return self._process_buy(
+            outcome = self._process_buy(
                 session,
                 alert,
                 intent,
                 signal_id,
                 symbol=intent.symbol or "",
                 log_prepared=log_prepared,
+                fingerprint=fingerprint,
+                row_index=row_index,
+                row=row,
+                leg=ExecutionLeg.BUY,
             )
+            return outcome == LegOutcome.FILLED
 
         if intent.action == Action.FLIP_TO:
             sell_symbol = intent.symbol or ""
             buy_symbol = intent.flip_to_symbol or ""
+            if session.settings.is_live and not self._flip_close_was_filled():
+                print(
+                    "[runner] Live FLIP open cannot be sized without an executable ETF stop; "
+                    "refusing the rotation so a close is not stranded in cash.",
+                    file=sys.stderr,
+                )
+                log_ctx = session.executor.log_context(signal_id, alert=alert)
+                log_ctx["rejection_reason"] = "missing_executable_stop"
+                self.logger.log_rejection(log_ctx)
+                return False
+            if not is_fresh_alert(alert.timestamp_utc, session.now_utc):
+                if not self._flip_close_was_filled():
+                    print(
+                        "[runner] Stale FLIP is not a fresh entry and has no persisted "
+                        "filled close; refusing to trade.",
+                        file=sys.stderr,
+                    )
+                    log_ctx = session.executor.log_context(signal_id, alert=alert)
+                    log_ctx["rejection_reason"] = "stale_alert"
+                    self.logger.log_rejection(log_ctx)
+                    return False
 
             sold = self._process_sell(
                 session,
@@ -451,59 +644,46 @@ class AssistantRunner:
                 TradeIntent(action=Action.CLOSE_POSITION, symbol=sell_symbol),
                 signal_id,
                 log_prepared=log_prepared,
+                fingerprint=fingerprint,
+                row_index=row_index,
+                row=row,
+                leg=ExecutionLeg.FLIP_CLOSE,
+                flip_buy_symbol=buy_symbol,
             )
-            if not sold:
-                # Sell may have completed on a prior poll while pending state was
-                # lost. If we are flat (not holding either leg), resume the owed buy
-                # instead of retrying a sell that would fail forever.
-                portfolio, positions, _, _ = session.broker_context()
-                if (
-                    buy_symbol
-                    and _position_qty(positions, sell_symbol) < 1
-                    and _position_qty(positions, buy_symbol) < 1
-                ):
-                    print(
-                        f"[runner] FLIP sell leg for {sell_symbol} already flat; "
-                        f"resuming owed buy for {buy_symbol}.",
-                        file=sys.stderr,
-                    )
-                    self._record_pending_flip(
-                        buy_symbol=buy_symbol,
-                        signal_id=signal_id,
+            if sold != LegOutcome.FILLED:
+                if self._flip_close_was_filled():
+                    buy = self._complete_flip_buy(
+                        session,
+                        alert,
+                        signal_id,
+                        log_prepared=log_prepared,
+                        fingerprint=fingerprint,
+                        row_index=row_index,
                         row=row,
                     )
-                    if self._complete_flip_buy(
-                        session, alert, signal_id, log_prepared=log_prepared
-                    ):
-                        return True
-                    print(
-                        f"[runner] FLIP buy leg for {buy_symbol} pending, "
-                        f"will retry next poll.",
-                        file=sys.stderr,
-                    )
-                    return True
+                    return buy == LegOutcome.FILLED
                 return False
 
-            # The sell leg is done and must never repeat. Record the owed buy leg so
-            # it survives an async sell fill or a transient failure and is retried on
-            # later polls instead of being silently dropped (which would strand the
-            # account in cash). Persist before attempting the buy so a crash in the
-            # buy path cannot lose the obligation.
             self._record_pending_flip(
                 buy_symbol=buy_symbol,
                 signal_id=signal_id,
                 row=row,
             )
-
-            if not self._complete_flip_buy(
-                session, alert, signal_id, log_prepared=log_prepared
-            ):
+            buy = self._complete_flip_buy(
+                session,
+                alert,
+                signal_id,
+                log_prepared=log_prepared,
+                fingerprint=fingerprint,
+                row_index=row_index,
+                row=row,
+            )
+            if buy != LegOutcome.FILLED:
                 print(
-                    f"[runner] FLIP sell done; buy leg for "
-                    f"{self.state.pending_flip_buy_symbol} pending, will retry next poll.",
+                    f"[runner] FLIP sell filled; buy leg for "
+                    f"{self.state.pending_flip_buy_symbol} pending.",
                     file=sys.stderr,
                 )
-            # Sell handled regardless of buy outcome; buy retries via pending state.
             return True
         return False
 
@@ -514,14 +694,18 @@ class AssistantRunner:
         signal_id: str,
         *,
         log_prepared: bool = True,
-    ) -> bool:
-        """Attempt the owed FLIP buy leg. On success, clear the pending state."""
+        fingerprint: str = "",
+        row_index: Optional[int] = None,
+        row: Optional[dict] = None,
+    ) -> LegOutcome:
+        """Attempt the owed FLIP buy leg. On fill, clear the pending state."""
 
         buy_symbol = self.state.pending_flip_buy_symbol
         if not buy_symbol:
-            return True
+            return LegOutcome.FILLED
 
         portfolio, positions, daily, weekly = session.broker_context()
+        resume_open = self._flip_close_was_filled()
         bought = self._process_buy(
             session,
             alert,
@@ -533,23 +717,25 @@ class AssistantRunner:
             daily_pnl_pct=daily,
             weekly_pnl_pct=weekly,
             is_new_entry=True,
-            stale_exempt=True,
+            stale_exempt=resume_open,
             log_prepared=log_prepared,
+            fingerprint=fingerprint or alert_fingerprint(row or self.state.pending_flip_row or {}),
+            row_index=row_index,
+            row=row or self.state.pending_flip_row,
+            leg=ExecutionLeg.FLIP_OPEN,
         )
-        if bought:
+        if bought == LegOutcome.FILLED:
             self._clear_pending_flip()
-            save_runner_state(self.settings.runner_state_path, self.state)
+            self._persist()
         return bought
 
     def resume_pending_flip(self, *, now_utc: Optional[datetime] = None) -> bool:
-        """Retry a FLIP buy leg whose sell already executed on an earlier poll.
-
-        Returns True only when the buy completes. Gives up (loudly) after
-        ``MAX_FLIP_BUY_ATTEMPTS`` so a permanently-blocked buy cannot spin forever.
-        """
+        """Retry a FLIP buy leg whose sell already filled on an earlier poll."""
 
         buy_symbol = self.state.pending_flip_buy_symbol
-        if not buy_symbol:
+        if not buy_symbol or not self.state.pending_flip_close_filled:
+            return False
+        if self.state.in_flight:
             return False
 
         now_utc = now_utc or datetime.now(timezone.utc)
@@ -563,7 +749,7 @@ class AssistantRunner:
             )
             print(f"[runner] Cannot resume pending FLIP buy: {exc}", file=sys.stderr)
             self._clear_pending_flip()
-            save_runner_state(self.settings.runner_state_path, self.state)
+            self._persist()
             return False
 
         signal_id = self.state.pending_flip_signal_id or self.executor.ingest_signal(alert)
@@ -572,11 +758,19 @@ class AssistantRunner:
         attempts = self.state.pending_flip_attempts
 
         bought = self._complete_flip_buy(
-            session, alert, signal_id, log_prepared=False
+            session, alert, signal_id, log_prepared=False, row=row
         )
-        if bought:
+        if bought == LegOutcome.FILLED:
             print(f"[runner] Completed pending FLIP buy for {buy_symbol}.")
             return True
+
+        if bought in {
+            LegOutcome.WORKING,
+            LegOutcome.AMBIGUOUS,
+            LegOutcome.RECONCILIATION_REQUIRED,
+        }:
+            self._persist()
+            return False
 
         if attempts >= MAX_FLIP_BUY_ATTEMPTS:
             self.logger.log_error(
@@ -600,7 +794,7 @@ class AssistantRunner:
             )
             self._clear_pending_flip()
 
-        save_runner_state(self.settings.runner_state_path, self.state)
+        self._persist()
         return False
 
     def _process_sell(
@@ -611,19 +805,24 @@ class AssistantRunner:
         signal_id: str,
         *,
         log_prepared: bool = True,
-    ) -> bool:
+        fingerprint: str = "",
+        row_index: Optional[int] = None,
+        row: Optional[dict] = None,
+        leg: ExecutionLeg = ExecutionLeg.SELL,
+        flip_buy_symbol: str = "",
+    ) -> LegOutcome:
         portfolio, positions, daily, weekly = session.broker_context()
         symbol = intent.symbol or alert.symbol
         qty = _position_qty(positions, symbol)
         if qty < 1:
             print(f"[runner] No {symbol} position to sell.", file=sys.stderr)
-            return False
+            return LegOutcome.REJECTED
 
         quotes = session.executor.broker.get_equity_quotes([symbol])
         quote = quotes.get(symbol.upper())
         if quote is None:
             print(f"[runner] No quote for {symbol}.", file=sys.stderr)
-            return False
+            return LegOutcome.REJECTED
 
         limit_price = limit_price_for_side(quote, Side.SELL)
         return session.execute_leg(
@@ -640,6 +839,11 @@ class AssistantRunner:
             signal_id=signal_id,
             is_new_entry=False,
             log_prepared=log_prepared,
+            fingerprint=fingerprint,
+            row_index=row_index,
+            row=row,
+            leg=leg,
+            flip_buy_symbol=flip_buy_symbol,
         )
 
     def _process_buy(
@@ -657,7 +861,11 @@ class AssistantRunner:
         is_new_entry: bool = True,
         stale_exempt: bool = False,
         log_prepared: bool = True,
-    ) -> bool:
+        fingerprint: str = "",
+        row_index: Optional[int] = None,
+        row: Optional[dict] = None,
+        leg: ExecutionLeg = ExecutionLeg.BUY,
+    ) -> LegOutcome:
         if portfolio is None or positions is None or daily_pnl_pct is None or weekly_pnl_pct is None:
             portfolio, positions, daily_pnl_pct, weekly_pnl_pct = session.broker_context()
 
@@ -665,21 +873,30 @@ class AssistantRunner:
         quote = quotes.get(symbol.upper())
         if quote is None:
             print(f"[runner] No quote for {symbol}.", file=sys.stderr)
-            return False
+            return LegOutcome.REJECTED
 
         limit_price = limit_price_for_side(quote, Side.BUY)
-        qty = compute_share_quantity(
-            account_value=portfolio.total_value,
-            cash=portfolio.cash,
-            limit_price=limit_price,
-            stop_price=alert.stop_loss,
-            max_position_pct=session.settings.max_position_pct,
-            min_cash_pct=session.settings.min_cash_pct,
-            max_risk_pct=session.settings.max_risk_pct,
-        )
-        if qty < 1:
-            print(f"[runner] Sized quantity is 0 for {symbol}; skipping.", file=sys.stderr)
-            return False
+        require_stop = session.settings.is_live and is_new_entry
+        if require_stop:
+            qty = 0
+        else:
+            try:
+                qty = compute_share_quantity(
+                    account_value=portfolio.total_value,
+                    cash=portfolio.cash,
+                    limit_price=limit_price,
+                    stop_price=None,
+                    max_position_pct=session.settings.max_position_pct,
+                    min_cash_pct=session.settings.min_cash_pct,
+                    max_risk_pct=session.settings.max_risk_pct,
+                    require_stop=False,
+                )
+            except InvalidStopError as exc:
+                print(f"[runner] Invalid stop for {symbol}: {exc}", file=sys.stderr)
+                return LegOutcome.REJECTED
+            if qty < 1:
+                print(f"[runner] Sized quantity is 0 for {symbol}; skipping.", file=sys.stderr)
+                return LegOutcome.REJECTED
 
         return session.execute_leg(
             alert=alert,
@@ -696,21 +913,197 @@ class AssistantRunner:
             is_new_entry=is_new_entry,
             stale_exempt=stale_exempt,
             log_prepared=log_prepared,
+            require_executable_stop=require_stop,
+            fingerprint=fingerprint,
+            row_index=row_index,
+            row=row,
+            leg=leg,
         )
+
+    def reconcile_in_flight(self, *, now_utc: Optional[datetime] = None) -> LegOutcome:
+        """Reconcile a persisted in-flight order. Never places a new logical order."""
+
+        inf = self.state.in_flight
+        if inf is None:
+            return LegOutcome.FILLED
+
+        now_utc = now_utc or datetime.now(timezone.utc)
+        session = self._new_session(now_utc)
+        inf.poll_count += 1
+        max_polls = self.settings.order_reconcile_max_polls
+        if inf.poll_count >= max_polls:
+            inf.broker_state = "reconciliation_timeout"
+            inf.phase = OrderPhase.TERMINAL_FAILURE.value
+            inf.extra["reason"] = "reconciliation_timeout"
+            self.logger.log_error(
+                {
+                    "source": "runner",
+                    "raw_payload_redacted": {
+                        "ref_id": inf.ref_id,
+                        "poll_count": inf.poll_count,
+                        "reason": "reconciliation_timeout",
+                    },
+                },
+                RuntimeError(
+                    f"In-flight order {inf.ref_id} still non-terminal after {inf.poll_count} polls."
+                ),
+            )
+            self._persist()
+            print(
+                f"[runner] Reconciliation timeout for ref_id={inf.ref_id}; "
+                "leaving unresolved, not resubmitting.",
+                file=sys.stderr,
+            )
+            return LegOutcome.RECONCILIATION_REQUIRED
+
+        try:
+            found = self.broker.get_equity_orders(
+                self.executor.account_number,
+                order_id=inf.broker_order_id or None,
+                ref_id=inf.ref_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.logger.log_error(
+                {"source": "runner", "raw_payload_redacted": {"ref_id": inf.ref_id}},
+                exc,
+            )
+            self._persist()
+            return LegOutcome.AMBIGUOUS
+
+        if not found:
+            if not inf.submit_attempted:
+                # Identity was persisted but the brokerage write never started.
+                self.state.in_flight = None
+                self._persist()
+                return LegOutcome.REJECTED
+            inf.broker_state = "reconciliation_required"
+            inf.extra["reason"] = "order_not_found_after_submit"
+            self.logger.log_error(
+                {
+                    "source": "runner",
+                    "raw_payload_redacted": {
+                        "ref_id": inf.ref_id,
+                        "reason": "order_not_found_after_submit",
+                    },
+                },
+                RuntimeError(
+                    "Submit was attempted but the broker has no matching order; "
+                    "refusing to place a second order."
+                ),
+            )
+            self._persist()
+            return LegOutcome.RECONCILIATION_REQUIRED
+
+        order = found[0]
+        inf.broker_order_id = order.order_id or inf.broker_order_id
+        inf.broker_state = order.state
+        inf.filled_quantity = int(order.filled_quantity or 0)
+        phase = normalize_order_state(order.state)
+        inf.phase = phase.value
+
+        if phase == OrderPhase.FILLED:
+            if inf.filled_quantity <= 0:
+                inf.filled_quantity = inf.quantity
+            if inf.filled_quantity < inf.quantity:
+                inf.extra["reason"] = "partial_fill_not_complete"
+                self._persist()
+                print(
+                    f"[runner] Partial fill {inf.filled_quantity}/{inf.quantity} "
+                    f"{inf.symbol}; not completing the leg.",
+                    file=sys.stderr,
+                )
+                return LegOutcome.RECONCILIATION_REQUIRED
+            if inf.is_new_entry:
+                self.state.trades_opened_today += 1
+            fingerprint = inf.fingerprint
+            row_index = inf.row_index
+            row = inf.row
+            signal_id = inf.signal_id
+            flip_buy = inf.flip_buy_symbol
+            was_close = inf.leg == ExecutionLeg.FLIP_CLOSE.value
+            was_open = inf.leg == ExecutionLeg.FLIP_OPEN.value
+            self.state.in_flight = None
+            if was_close:
+                self._record_pending_flip(
+                    buy_symbol=flip_buy,
+                    signal_id=signal_id,
+                    row=row or {},
+                    close_order_id=order.order_id,
+                )
+                self.state.last_fingerprint = fingerprint
+                if row_index is not None:
+                    self.state.last_processed_count = row_index + 1
+                self.state.inflight_fingerprint = ""
+                self.state.inflight_signal_id = ""
+                self._persist()
+                if row:
+                    try:
+                        alert = parse_alert_row(row)
+                    except Exception:
+                        alert = None
+                    if alert is not None:
+                        self._complete_flip_buy(
+                            session,
+                            alert,
+                            signal_id,
+                            log_prepared=False,
+                            fingerprint=fingerprint,
+                            row_index=row_index,
+                            row=row,
+                        )
+            else:
+                self.state.last_fingerprint = fingerprint
+                if row_index is not None:
+                    self.state.last_processed_count = row_index + 1
+                self.state.inflight_fingerprint = ""
+                self.state.inflight_signal_id = ""
+                if was_open:
+                    self._clear_pending_flip()
+                self._persist()
+            print(f"[runner] Reconciled fill for {inf.symbol} ref_id={inf.ref_id}.")
+            return LegOutcome.FILLED
+
+        if phase == OrderPhase.TERMINAL_FAILURE:
+            self._persist()
+            print(
+                f"[runner] Reconciled terminal failure {order.state} for {inf.symbol}.",
+                file=sys.stderr,
+            )
+            return LegOutcome.FAILED
+
+        if phase == OrderPhase.UNKNOWN:
+            inf.extra["reason"] = "unknown_broker_state"
+            self._persist()
+            return LegOutcome.RECONCILIATION_REQUIRED
+
+        self._persist()
+        print(f"[runner] Order {inf.ref_id} still {order.state}.")
+        return LegOutcome.WORKING
 
     def run_once(self, *, now_utc: Optional[datetime] = None) -> bool:
         now_utc = now_utc or datetime.now(timezone.utc)
-        # Finish any FLIP whose sell executed but whose buy leg is still owed before
-        # looking at new rows, so a rotation always completes both legs.
-        resumed = self.resume_pending_flip(now_utc=now_utc)
-        if self.state.pending_flip_buy_symbol:
-            # Do not process newer journal rows until the owed buy completes or is
-            # abandoned; otherwise a new signal could trade while still flat.
-            return resumed
+        completed = False
+        if self.state.in_flight:
+            outcome = self.reconcile_in_flight(now_utc=now_utc)
+            if self.state.in_flight:
+                return False
+            completed = outcome == LegOutcome.FILLED
+            if self.state.pending_flip_buy_symbol:
+                resumed = self.resume_pending_flip(now_utc=now_utc)
+                if self.state.in_flight or self.state.pending_flip_buy_symbol:
+                    return resumed
+                completed = completed or resumed
+        else:
+            resumed = self.resume_pending_flip(now_utc=now_utc)
+            if self.state.in_flight:
+                return False
+            if self.state.pending_flip_buy_symbol:
+                return resumed
+            completed = resumed
         rows = _load_journal_rows(self.settings.alerts_journal_path)
         if not rows:
-            return resumed
-        any_handled = resumed
+            return completed
+        any_handled = completed
         pending = pending_journal_entries(
             rows,
             self.state.last_fingerprint,
@@ -720,10 +1113,8 @@ class AssistantRunner:
             if self.process_row(row, now_utc=now_utc, row_index=idx):
                 any_handled = True
             else:
-                # Do not advance past a failed row; later rows must wait until this
-                # one succeeds so they cannot orphan it when last_fingerprint moves.
                 break
-            if self.state.pending_flip_buy_symbol:
+            if self.state.pending_flip_buy_symbol or self.state.in_flight:
                 break
         return any_handled
 
@@ -736,6 +1127,8 @@ class AssistantRunner:
         while True:
             try:
                 self.run_once()
+            except StateIntegrityError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 self.logger.log_error({"source": "runner"}, exc)
                 print(f"[runner] Error: {exc}", file=sys.stderr)

@@ -138,7 +138,9 @@ class AuditLogger:
 
     # -- writing ----------------------------------------------------------------
 
-    def _write(self, filename: str, source: str, event_type: str, event: dict) -> dict:
+    def _write(
+        self, filename: str, source: str, event_type: str, event: dict, *, strict: bool = False
+    ) -> dict:
         envelope = self._build_envelope(source, event_type, event)
         redacted = redact(envelope)
         category = category_for_filename(filename)
@@ -147,6 +149,10 @@ class AuditLogger:
         except Exception as exc:  # noqa: BLE001 - any write failure blocks live trading
             self._write_failed = True
             report_log_backend_failure(category, exc)
+            if strict:
+                raise LoggingUnavailableError(
+                    f"Audit write failed for {event_type}; refusing to proceed."
+                ) from exc
         return redacted
 
     # -- public API -------------------------------------------------------------
@@ -180,6 +186,20 @@ class AuditLogger:
     def log_order_prepared(self, event: dict) -> dict:
         return self._write(
             ORDERS_LOG, event.pop("source", "cursor"), "order_prepared", event
+        )
+
+    def log_order_placement_attempted(self, event: dict, *, strict: bool = True) -> dict:
+        """Record that a brokerage write is about to happen.
+
+        Strict by default: a failed write raises so the caller cannot place.
+        """
+
+        return self._write(
+            ORDERS_LOG,
+            event.pop("source", "cursor"),
+            "order_placement_attempted",
+            event,
+            strict=strict,
         )
 
     def log_order_submitted(self, event: dict) -> dict:

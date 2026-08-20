@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from robinhood_agentic.sizing import compute_share_quantity
+import pytest
+
+from robinhood_agentic.sizing import InvalidStopError, compute_share_quantity
 
 
 def test_standard_case_allocation_or_risk_binds():
@@ -63,3 +65,54 @@ def test_always_integer_floor_not_round():
     )
     assert isinstance(qty, int)
     assert qty == 13
+
+
+def test_valid_same_instrument_stop_binds_max_risk_pct():
+    qty = compute_share_quantity(
+        account_value=Decimal("10000"),
+        cash=Decimal("10000"),
+        limit_price=Decimal("72"),
+        stop_price=Decimal("22"),
+    )
+    assert qty == 2
+
+
+def test_qqq_denominated_stop_does_not_skip_risk_cap():
+    with pytest.raises(InvalidStopError, match="not below long entry"):
+        compute_share_quantity(
+            account_value=Decimal("10000"),
+            cash=Decimal("10000"),
+            limit_price=Decimal("72"),
+            stop_price=Decimal("480"),
+        )
+
+
+def test_sqqq_inverted_signal_stop_is_rejected():
+    with pytest.raises(InvalidStopError, match="not below long entry"):
+        compute_share_quantity(
+            account_value=Decimal("10000"),
+            cash=Decimal("10000"),
+            limit_price=Decimal("20.20"),
+            stop_price=Decimal("21.80"),
+        )
+
+
+def test_stop_above_long_entry_is_rejected():
+    with pytest.raises(InvalidStopError):
+        compute_share_quantity(
+            account_value=Decimal("10000"),
+            cash=Decimal("10000"),
+            limit_price=Decimal("72"),
+            stop_price=Decimal("73"),
+        )
+
+
+def test_live_require_stop_rejects_missing_stop():
+    with pytest.raises(InvalidStopError, match="instrument-correct ETF stop"):
+        compute_share_quantity(
+            account_value=Decimal("10000"),
+            cash=Decimal("10000"),
+            limit_price=Decimal("72"),
+            stop_price=None,
+            require_stop=True,
+        )

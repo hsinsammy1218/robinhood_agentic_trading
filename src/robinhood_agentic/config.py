@@ -68,6 +68,7 @@ class Settings:
     min_cash_pct: Decimal = Decimal("0.20")
     max_risk_pct: Decimal = Decimal("0.01")
     allowed_symbols: tuple[str, ...] = ("TQQQ", "SQQQ")
+    order_reconcile_max_polls: int = 20
 
     def __post_init__(self) -> None:
         if self.environment not in VALID_ENVIRONMENTS:
@@ -119,4 +120,5 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         min_cash_pct=_to_decimal(source.get("MIN_CASH_PCT"), Decimal("0.20")),
         max_risk_pct=_to_decimal(source.get("MAX_RISK_PCT"), Decimal("0.01")),
         allowed_symbols=allowed or ("TQQQ", "SQQQ"),
+        order_reconcile_max_polls=_to_int(source.get("ORDER_RECONCILE_MAX_POLLS"), 20),
     )

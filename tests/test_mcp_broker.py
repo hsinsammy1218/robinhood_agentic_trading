@@ -99,7 +99,24 @@ def _handler(name: str, arguments: dict):
                 "state": "queued",
                 "quantity": arguments["quantity"],
                 "price": arguments.get("limit_price"),
+                "ref_id": arguments.get("ref_id"),
             }
+        }
+    if name == "get_equity_orders":
+        return {
+            "orders": [
+                {
+                    "order": {
+                        "id": "ord-1",
+                        "symbol": "TQQQ",
+                        "side": "buy",
+                        "state": "queued",
+                        "quantity": "1",
+                        "price": "72",
+                        "ref_id": arguments.get("ref_id") or "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    }
+                }
+            ]
         }
     raise AssertionError(f"unexpected tool {name}")
 
@@ -116,7 +133,11 @@ def test_mcp_client_uses_transport_for_reads():
 
 def test_mcp_client_places_order_when_orders_enabled():
     settings = load_settings(
-        {"ENABLE_REAL_MCP": "true", "ENABLE_REAL_MCP_ORDERS": "true"}
+        {
+            "TRADING_ENV": "live",
+            "ENABLE_REAL_MCP": "true",
+            "ENABLE_REAL_MCP_ORDERS": "true",
+        }
     )
     transport = CallableMcpTransport(_handler)
     client = McpBrokerClient(settings, transport=transport)
@@ -128,9 +149,11 @@ def test_mcp_client_places_order_when_orders_enabled():
         order_type="limit",
         quantity=1,
         limit_price=Decimal("72"),
+        ref_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
     )
     assert result.order_id == "ord-1"
     assert transport.calls[-1][0] == "place_equity_order"
+    assert transport.calls[-1][1]["ref_id"] == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
 
 def test_mcp_place_blocked_by_default():

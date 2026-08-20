@@ -1,13 +1,13 @@
 """Real Robinhood MCP broker client - gated and disabled by default.
 
-Read-only methods require ``ENABLE_REAL_MCP=true``; placing an order additionally requires
-``ENABLE_REAL_MCP_ORDERS=true``. Pass a concrete :class:`~.mcp_transport.McpTransport` (HTTP by
-default) so the client can reach ``agent.robinhood.com``.
+Read-only methods require ``ENABLE_REAL_MCP=true``. Placing an order additionally requires
+``TRADING_ENV=live``, ``ENABLE_REAL_MCP_ORDERS=true``, and a caller-supplied stable ``ref_id``.
+Pass a concrete :class:`~.mcp_transport.McpTransport` (HTTP by default) so the client can reach
+``agent.robinhood.com``.
 """
 
 from __future__ import annotations
 
-import uuid
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -105,16 +105,32 @@ def _parse_positions(data: dict[str, Any]) -> list[Position]:
 
 
 def _parse_order_result(data: dict[str, Any], *, ref_id: Optional[str]) -> OrderResult:
-    order = data.get("order") or {}
-    qty_raw = order.get("quantity") or order.get("cumulative_quantity") or "0"
+    order = data.get("order") or data
+    if not isinstance(order, dict):
+        order = {}
+    qty_raw = order.get("quantity") or "0"
+    filled_raw = (
+        order.get("cumulative_quantity")
+        or order.get("filled_quantity")
+        or order.get("filled_qty")
+        or 0
+    )
+    requested = int(_decimal(qty_raw))
+    filled = int(_decimal(filled_raw, default="0"))
+    state = str(order.get("state") or "unknown")
+    if filled == 0 and state.lower() in {"filled", "executed"}:
+        filled = requested
+    raw_ref = str(order.get("ref_id") or ref_id or "")
     return OrderResult(
         order_id=str(order.get("id") or ""),
         symbol=str(order.get("symbol") or "").upper(),
         side=Side(str(order.get("side") or "buy").lower()),
-        quantity=int(_decimal(qty_raw)),
-        limit_price=_decimal(order.get("price")),
-        state=str(order.get("state") or "unknown"),
-        raw={"order": order, "ref_id": ref_id},
+        quantity=requested,
+        limit_price=_decimal(order.get("price") or order.get("limit_price")),
+        state=state,
+        raw={"order": order, "ref_id": raw_ref},
+        filled_quantity=filled,
+        ref_id=raw_ref,
     )
 
 
@@ -146,6 +162,11 @@ class McpBrokerClient:
         if not self._settings.enable_real_mcp_orders:
             raise RealMcpDisabledError(
                 "Real MCP order placement is disabled. Set ENABLE_REAL_MCP_ORDERS=true to enable it."
+            )
+        if not self._settings.is_live:
+            raise RealMcpDisabledError(
+                "Real MCP order placement requires TRADING_ENV=live. "
+                f"Current TRADING_ENV={self._settings.environment!r}."
             )
 
     def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -229,6 +250,39 @@ class McpBrokerClient:
             market_data_disclosure=str(data.get("market_data_disclosure") or ""),
         )
 
+    def get_equity_orders(
+        self,
+        account_number: str,
+        *,
+        order_id: Optional[str] = None,
+        ref_id: Optional[str] = None,
+    ) -> list[OrderResult]:
+        """Query working/historical equity orders for reconciliation (read-only)."""
+
+        self._require_read()
+        arguments: dict[str, Any] = {"account_number": account_number}
+        if order_id:
+            arguments["order_id"] = order_id
+        if ref_id:
+            arguments["ref_id"] = ref_id
+        data = self._call("get_equity_orders", arguments)
+        rows = data.get("orders") or data.get("results") or data.get("data") or []
+        if isinstance(data, dict) and data.get("order"):
+            rows = [data]
+        if isinstance(rows, dict):
+            rows = [rows]
+        results: list[OrderResult] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            parsed = _parse_order_result(row, ref_id=ref_id)
+            if order_id and parsed.order_id and parsed.order_id != order_id:
+                continue
+            if ref_id and parsed.ref_id != ref_id:
+                continue
+            results.append(parsed)
+        return results
+
     def place_equity_order(
         self,
         account_number: str,
@@ -240,7 +294,12 @@ class McpBrokerClient:
         ref_id: Optional[str] = None,
     ) -> OrderResult:
         self._require_orders()
-        ref = ref_id or str(uuid.uuid4())
+        if not (ref_id or "").strip():
+            raise RealMcpDisabledError(
+                "Live MCP order placement requires a caller-supplied stable ref_id; "
+                "refusing to mint a new brokerage identity."
+            )
+        ref = str(ref_id).strip()
         data = self._call(
             "place_equity_order",
             {

@@ -74,10 +74,12 @@ def test_full_buy_flow_writes_full_audit_trail(executor, buy_alert, settings, po
 
     order_events = [e["event_type"] for e in read_jsonl(logs / "orders.jsonl")]
     assert "order_prepared" in order_events
+    assert "order_placement_attempted" in order_events
     assert "order_submitted" in order_events
     assert "order_result" in order_events
-    # Prepared must precede submitted which must precede the result.
-    assert order_events.index("order_prepared") < order_events.index("order_submitted")
+    # Prepared must precede the placement attempt, which precedes broker-accepted submitted.
+    assert order_events.index("order_prepared") < order_events.index("order_placement_attempted")
+    assert order_events.index("order_placement_attempted") < order_events.index("order_submitted")
     assert order_events.index("order_submitted") < order_events.index("order_result")
 
 
@@ -129,7 +131,7 @@ def test_flip_runs_two_approved_legs(journal_rows, settings, now_utc, tmp_path):
         account_value=refreshed.total_value,
         cash=refreshed.cash,
         limit_price=Decimal("20.20"),
-        stop_price=alert.stop_loss,
+        stop_price=Decimal("18.00"),
     )
     assert buy_qty >= 1
     buy_intent = TradeIntent(action=Action.OPEN_LONG, symbol="SQQQ")
