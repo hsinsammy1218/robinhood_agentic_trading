@@ -46,6 +46,7 @@ latches enable `McpBrokerClient`.
 
 ```bash
 git submodule update --init --recursive
+# Uses repo .venv/bin/python when present (Linux images often have python3, not python).
 DATA_DIR=./runtime bash scripts/local_start.sh   # dry-run watcher + executor loop
 ```
 

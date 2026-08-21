@@ -17,11 +17,22 @@ if [[ ! -f vendor/tqqq-sqqq-alerts/main.py ]]; then
   exit 1
 fi
 
+if [[ -z "${PYTHON:-}" && -x "$REPO_ROOT/.venv/bin/python" ]]; then
+  export PYTHON="$REPO_ROOT/.venv/bin/python"
+  export PATH="$REPO_ROOT/.venv/bin:$PATH"
+fi
+
+export PYTHONUNBUFFERED=1
 export DATA_DIR="${DATA_DIR:-$REPO_ROOT/runtime}"
 export TRADING_ENV="${TRADING_ENV:-dry_run}"
 export AUTO_APPROVE="${AUTO_APPROVE:-true}"
 export ENABLE_REAL_MCP="${ENABLE_REAL_MCP:-false}"
 export ENABLE_REAL_MCP_ORDERS="${ENABLE_REAL_MCP_ORDERS:-false}"
 export POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-60}"
+
+if [[ -n "${PYTHON:-}" ]] && ! "$PYTHON" -c "import requests" >/dev/null 2>&1; then
+  echo "[local_start] installing signal-engine deps into $PYTHON ..."
+  "$PYTHON" -m pip install -r "$REPO_ROOT/vendor/tqqq-sqqq-alerts/requirements.txt"
+fi
 
 exec bash "$REPO_ROOT/render_start.sh"
