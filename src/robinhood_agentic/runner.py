@@ -54,6 +54,7 @@ from .persistence import StateIntegrityError, atomic_write_json, load_json_objec
 from .position_state import load_position_state, reconcile
 from .risk import validate_trade
 from .run_context import RunContext
+from .etf_stops import resolve_executable_long_stop
 from .signals import parse_alert_row, read_journal_rows, to_trade_intent
 from .sizing import InvalidStopError, compute_share_quantity
 
@@ -288,6 +289,7 @@ class TradingSession:
         stale_exempt: bool = False,
         log_prepared: bool = True,
         require_executable_stop: bool = False,
+        executable_stop: Optional[Decimal] = None,
         fingerprint: str = "",
         row_index: Optional[int] = None,
         row: Optional[dict] = None,
@@ -313,7 +315,7 @@ class TradingSession:
             limit_price=limit_price if quantity >= 1 else None,
             stale_exempt=stale_exempt,
             require_executable_stop=require_executable_stop,
-            executable_stop=None,
+            executable_stop=executable_stop,
             logger=self.executor.logger,
             log_context=log_ctx,
         )
@@ -336,6 +338,7 @@ class TradingSession:
             limit_price=limit_price,
             portfolio=portfolio,
             signal_id=signal_id,
+            stop_loss=executable_stop,
             log_prepared=log_prepared,
         )
 
@@ -617,15 +620,28 @@ class AssistantRunner:
             sell_symbol = intent.symbol or ""
             buy_symbol = intent.flip_to_symbol or ""
             if session.settings.is_live and not self._flip_close_was_filled():
-                print(
-                    "[runner] Live FLIP open cannot be sized without an executable ETF stop; "
-                    "refusing the rotation so a close is not stranded in cash.",
-                    file=sys.stderr,
-                )
-                log_ctx = session.executor.log_context(signal_id, alert=alert)
-                log_ctx["rejection_reason"] = "missing_executable_stop"
-                self.logger.log_rejection(log_ctx)
-                return False
+                try:
+                    priced = _buy_limit_and_stop(session, buy_symbol, alert)
+                except InvalidStopError as exc:
+                    print(
+                        f"[runner] Live FLIP open cannot use an executable ETF stop "
+                        f"for {buy_symbol}: {exc}; refusing the rotation.",
+                        file=sys.stderr,
+                    )
+                    log_ctx = session.executor.log_context(signal_id, alert=alert)
+                    log_ctx["rejection_reason"] = "invalid_executable_stop"
+                    self.logger.log_rejection(log_ctx)
+                    return False
+                if priced is None:
+                    print(
+                        f"[runner] Live FLIP open has no quote for {buy_symbol}; "
+                        "refusing the rotation so a close is not stranded in cash.",
+                        file=sys.stderr,
+                    )
+                    log_ctx = session.executor.log_context(signal_id, alert=alert)
+                    log_ctx["rejection_reason"] = "missing_executable_stop"
+                    self.logger.log_rejection(log_ctx)
+                    return False
             if not is_fresh_alert(alert.timestamp_utc, session.now_utc):
                 if not self._flip_close_was_filled():
                     print(
@@ -869,34 +885,34 @@ class AssistantRunner:
         if portfolio is None or positions is None or daily_pnl_pct is None or weekly_pnl_pct is None:
             portfolio, positions, daily_pnl_pct, weekly_pnl_pct = session.broker_context()
 
-        quotes = session.executor.broker.get_equity_quotes([symbol])
-        quote = quotes.get(symbol.upper())
-        if quote is None:
+        require_stop = session.settings.is_live and is_new_entry
+        try:
+            priced = _buy_limit_and_stop(session, symbol, alert)
+        except InvalidStopError as exc:
+            print(f"[runner] Invalid ETF stop for {symbol}: {exc}", file=sys.stderr)
+            return LegOutcome.REJECTED
+        if priced is None:
             print(f"[runner] No quote for {symbol}.", file=sys.stderr)
             return LegOutcome.REJECTED
+        limit_price, executable_stop = priced
 
-        limit_price = limit_price_for_side(quote, Side.BUY)
-        require_stop = session.settings.is_live and is_new_entry
-        if require_stop:
-            qty = 0
-        else:
-            try:
-                qty = compute_share_quantity(
-                    account_value=portfolio.total_value,
-                    cash=portfolio.cash,
-                    limit_price=limit_price,
-                    stop_price=None,
-                    max_position_pct=session.settings.max_position_pct,
-                    min_cash_pct=session.settings.min_cash_pct,
-                    max_risk_pct=session.settings.max_risk_pct,
-                    require_stop=False,
-                )
-            except InvalidStopError as exc:
-                print(f"[runner] Invalid stop for {symbol}: {exc}", file=sys.stderr)
-                return LegOutcome.REJECTED
-            if qty < 1:
-                print(f"[runner] Sized quantity is 0 for {symbol}; skipping.", file=sys.stderr)
-                return LegOutcome.REJECTED
+        try:
+            qty = compute_share_quantity(
+                account_value=portfolio.total_value,
+                cash=portfolio.cash,
+                limit_price=limit_price,
+                stop_price=executable_stop,
+                max_position_pct=session.settings.max_position_pct,
+                min_cash_pct=session.settings.min_cash_pct,
+                max_risk_pct=session.settings.max_risk_pct,
+                require_stop=require_stop,
+            )
+        except InvalidStopError as exc:
+            print(f"[runner] Invalid stop for {symbol}: {exc}", file=sys.stderr)
+            return LegOutcome.REJECTED
+        if qty < 1:
+            print(f"[runner] Sized quantity is 0 for {symbol}; skipping.", file=sys.stderr)
+            return LegOutcome.REJECTED
 
         return session.execute_leg(
             alert=alert,
@@ -914,6 +930,7 @@ class AssistantRunner:
             stale_exempt=stale_exempt,
             log_prepared=log_prepared,
             require_executable_stop=require_stop,
+            executable_stop=executable_stop,
             fingerprint=fingerprint,
             row_index=row_index,
             row=row,
@@ -1133,6 +1150,26 @@ class AssistantRunner:
                 self.logger.log_error({"source": "runner"}, exc)
                 print(f"[runner] Error: {exc}", file=sys.stderr)
             time.sleep(self.settings.poll_interval_seconds)
+
+
+def _buy_limit_and_stop(
+    session: TradingSession,
+    symbol: str,
+    alert: ParsedAlert,
+) -> Optional[tuple[Decimal, Decimal]]:
+    """Live ETF ask/limit plus an executable long stop. None if no quote."""
+
+    quotes = session.executor.broker.get_equity_quotes([symbol])
+    quote = quotes.get(symbol.upper())
+    if quote is None:
+        return None
+    limit_price = limit_price_for_side(quote, Side.BUY)
+    stop = resolve_executable_long_stop(
+        limit_price=limit_price,
+        journal_etf_stop=alert.etf_stop_price,
+        stop_loss_pct=session.settings.stop_loss_pct,
+    )
+    return limit_price, stop
 
 
 def _position_state_dict(settings: Settings) -> Optional[dict]:

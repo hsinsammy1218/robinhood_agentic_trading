@@ -126,8 +126,9 @@ class Executor:
             side=side,
             quantity=quantity,
             limit_price=Decimal(limit_price),
-            stop_loss=stop_loss if stop_loss is not None else alert.stop_loss,
-            take_profit=take_profit if take_profit is not None else alert.take_profit,
+            # Do not fall back to journal QQQ stop/TP; only ETF prices belong here.
+            stop_loss=stop_loss,
+            take_profit=take_profit,
             account_value=portfolio.total_value,
             allocation_pct=allocation_pct,
             signal=alert.signal,

@@ -7,11 +7,15 @@ reads secrets; account numbers and tokens are supplied at call time, never defau
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
 VALID_ENVIRONMENTS = ("dry_run", "paper", "live")
+
+# Vendored watcher writes these files when run from the repo root without DATA_DIR.
+_DEFAULT_JOURNAL = "vendor/tqqq-sqqq-alerts/alerts_journal.csv"
+_DEFAULT_POSITION_STATE = "vendor/tqqq-sqqq-alerts/position_state.json"
 
 
 class ConfigError(Exception):
@@ -59,14 +63,17 @@ class Settings:
     log_backend: str = "jsonl"
     supabase_url: str = ""
     supabase_service_role_key: str = ""
-    alerts_journal_path: Path = Path("../tqqq-sqqq-alerts/alerts_journal.csv")
-    position_state_path: Path = Path("../tqqq-sqqq-alerts/position_state.json")
+    alerts_journal_path: Path = Path(_DEFAULT_JOURNAL)
+    position_state_path: Path = Path(_DEFAULT_POSITION_STATE)
     min_confidence_to_trade: int = 62
     max_daily_loss_pct: Decimal = Decimal("0.02")
     max_weekly_loss_pct: Decimal = Decimal("0.05")
     max_position_pct: Decimal = Decimal("0.10")
     min_cash_pct: Decimal = Decimal("0.20")
     max_risk_pct: Decimal = Decimal("0.01")
+    # Same default as vendor/tqqq-sqqq-alerts STOP_LOSS_PCT. Applied to the live
+    # ETF limit for executable long stops; not a QQQ→ETF dollar conversion.
+    stop_loss_pct: Decimal = Decimal("0.08")
     allowed_symbols: tuple[str, ...] = ("TQQQ", "SQQQ")
     order_reconcile_max_polls: int = 20
 
@@ -74,6 +81,10 @@ class Settings:
         if self.environment not in VALID_ENVIRONMENTS:
             raise ConfigError(
                 f"TRADING_ENV must be one of {VALID_ENVIRONMENTS}, got {self.environment!r}"
+            )
+        if self.stop_loss_pct <= 0 or self.stop_loss_pct >= 1:
+            raise ConfigError(
+                f"STOP_LOSS_PCT must be between 0 and 1 exclusive, got {self.stop_loss_pct!r}"
             )
 
     @property
@@ -107,18 +118,15 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         log_backend=(source.get("LOG_BACKEND") or "jsonl").strip().lower(),
         supabase_url=(source.get("SUPABASE_URL") or "").strip(),
         supabase_service_role_key=(source.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip(),
-        alerts_journal_path=Path(
-            source.get("ALERTS_JOURNAL_PATH") or "../tqqq-sqqq-alerts/alerts_journal.csv"
-        ),
-        position_state_path=Path(
-            source.get("POSITION_STATE_PATH") or "../tqqq-sqqq-alerts/position_state.json"
-        ),
+        alerts_journal_path=Path(source.get("ALERTS_JOURNAL_PATH") or _DEFAULT_JOURNAL),
+        position_state_path=Path(source.get("POSITION_STATE_PATH") or _DEFAULT_POSITION_STATE),
         min_confidence_to_trade=_to_int(source.get("MIN_CONFIDENCE_TO_TRADE"), 62),
         max_daily_loss_pct=_to_decimal(source.get("MAX_DAILY_LOSS_PCT"), Decimal("0.02")),
         max_weekly_loss_pct=_to_decimal(source.get("MAX_WEEKLY_LOSS_PCT"), Decimal("0.05")),
         max_position_pct=_to_decimal(source.get("MAX_POSITION_PCT"), Decimal("0.10")),
         min_cash_pct=_to_decimal(source.get("MIN_CASH_PCT"), Decimal("0.20")),
         max_risk_pct=_to_decimal(source.get("MAX_RISK_PCT"), Decimal("0.01")),
+        stop_loss_pct=_to_decimal(source.get("STOP_LOSS_PCT"), Decimal("0.08")),
         allowed_symbols=allowed or ("TQQQ", "SQQQ"),
         order_reconcile_max_polls=_to_int(source.get("ORDER_RECONCILE_MAX_POLLS"), 20),
     )

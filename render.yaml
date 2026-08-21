@@ -78,6 +78,10 @@ services:
         value: "0.20"
       - key: MAX_RISK_PCT
         value: "0.01"
+      # Same percentage the signal engine uses on QQQ; applied to the live ETF quote
+      # for executable long stops (not a QQQ-dollar conversion).
+      - key: STOP_LOSS_PCT
+        value: "0.08"
 
       # ---- Signal engine behavior ----
       - key: DRY_RUN                   # signal engine: false = send Discord alerts

@@ -54,21 +54,22 @@ def _seeded_broker(*, positions=None, place_state="filled", **kwargs) -> MockRob
     )
 
 
-def _live_runner(tmp_path, journal, broker) -> AssistantRunner:
-    settings = load_settings(
-        {
-            "TRADING_ENV": "live",
-            "AUTO_APPROVE": "true",
-            "ENABLE_REAL_MCP": "true",
-            "ENABLE_REAL_MCP_ORDERS": "true",
-            "ROBINHOOD_ACCOUNT_NUMBER": "acct-1",
-            "ROBINHOOD_MCP_AUTHORIZATION": "Bearer test",
-            "ALERTS_JOURNAL_PATH": str(journal),
-            "LOG_DIR": str(tmp_path / "logs"),
-            "RUNNER_STATE_PATH": str(tmp_path / "runner_state.json"),
-            "LOG_BACKEND": "jsonl",
-        }
-    )
+def _live_runner(tmp_path, journal, broker, extra_env=None) -> AssistantRunner:
+    env = {
+        "TRADING_ENV": "live",
+        "AUTO_APPROVE": "true",
+        "ENABLE_REAL_MCP": "true",
+        "ENABLE_REAL_MCP_ORDERS": "true",
+        "ROBINHOOD_ACCOUNT_NUMBER": "acct-1",
+        "ROBINHOOD_MCP_AUTHORIZATION": "Bearer test",
+        "ALERTS_JOURNAL_PATH": str(journal),
+        "LOG_DIR": str(tmp_path / "logs"),
+        "RUNNER_STATE_PATH": str(tmp_path / "runner_state.json"),
+        "LOG_BACKEND": "jsonl",
+    }
+    if extra_env:
+        env.update(extra_env)
+    settings = load_settings(env)
     runner = AssistantRunner(settings)
     runner.broker = broker
     runner.executor.broker = broker
@@ -433,11 +434,50 @@ def test_live_entry_without_executable_stop_is_rejected(
     assert result.rejection_reason == "missing_executable_stop"
 
 
-def test_live_runner_buy_fails_closed_without_etf_stop(tmp_path, journal_rows):
+def test_live_runner_buy_places_with_pct_etf_stop(tmp_path, journal_rows):
     journal = tmp_path / "alerts_journal.csv"
     row = journal_rows["buy_tqqq"]
     _write_journal_row(journal, row)
     broker = _seeded_broker()
+    runner = _live_runner(tmp_path, journal, broker)
+    now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
+    assert runner.process_row(row, now_utc=now)
+    placed = [c for n, c in broker.calls if n == "place_equity_order"]
+    assert len(placed) == 1
+    assert placed[0]["symbol"] == "TQQQ"
+    assert placed[0]["side"] == Side.BUY
+    assert placed[0]["quantity"] >= 1
+    assert runner.state.trades_opened_today == 1
+
+
+def test_live_runner_buy_ignores_journal_qqq_stop_for_sizing(tmp_path, journal_rows):
+    """Wide STOP_LOSS_PCT binds risk; journal stop_price would have allocated 13 shares."""
+    journal = tmp_path / "alerts_journal.csv"
+    row = journal_rows["buy_tqqq"]
+    _write_journal_row(journal, row)
+    broker = _seeded_broker()
+    runner = _live_runner(tmp_path, journal, broker, extra_env={"STOP_LOSS_PCT": "0.50"})
+    now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
+    assert runner.process_row(row, now_utc=now)
+    placed = [c for n, c in broker.calls if n == "place_equity_order"]
+    assert len(placed) == 1
+    # limit 72.05, 50% stop → risk ~36/share, $100 risk budget → 2 shares.
+    assert placed[0]["quantity"] == 2
+
+
+def test_live_runner_buy_fails_closed_without_quote(tmp_path, journal_rows):
+    journal = tmp_path / "alerts_journal.csv"
+    row = journal_rows["buy_tqqq"]
+    _write_journal_row(journal, row)
+    broker = MockRobinhoodClient(
+        portfolio=PortfolioSnapshot(
+            total_value=Decimal("10000"),
+            cash=Decimal("10000"),
+            buying_power=Decimal("10000"),
+        ),
+        quotes={},
+        place_state="filled",
+    )
     runner = _live_runner(tmp_path, journal, broker)
     now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
     assert not runner.process_row(row, now_utc=now)
@@ -445,15 +485,63 @@ def test_live_runner_buy_fails_closed_without_etf_stop(tmp_path, journal_rows):
     assert runner.state.trades_opened_today == 0
 
 
-def test_live_flip_does_not_sell_when_open_cannot_be_sized(tmp_path, journal_rows):
+def test_live_runner_buy_uses_journal_etf_stop_when_valid(tmp_path, journal_rows):
+    journal = tmp_path / "alerts_journal.csv"
+    row = dict(journal_rows["buy_tqqq"])
+    row["etf_stop_price"] = "22.00"
+    _write_journal_row(journal, row)
+    broker = _seeded_broker()
+    runner = _live_runner(tmp_path, journal, broker)
+    now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
+    assert runner.process_row(row, now_utc=now)
+    placed = [c for n, c in broker.calls if n == "place_equity_order"]
+    assert len(placed) == 1
+    # limit 72.05 - 22 = 50.05 risk/share → 1 share at 1% of $10k.
+    assert placed[0]["quantity"] == 1
+
+
+def test_live_flip_executes_when_etf_stop_can_be_derived(tmp_path, journal_rows):
     journal = tmp_path / "alerts_journal.csv"
     row = journal_rows["flip_to_sqqq"]
     _write_journal_row(journal, row)
+    ps = tmp_path / "ps.json"
+    ps.write_text(json.dumps({"symbol": "TQQQ"}), encoding="utf-8")
     broker = _seeded_broker(
         positions=[Position("TQQQ", Decimal("12"), average_buy_price=Decimal("70"))]
     )
-    runner = _live_runner(tmp_path, journal, broker)
-    (tmp_path / "ps.json").write_text(json.dumps({"symbol": "TQQQ"}), encoding="utf-8")
+    runner = _live_runner(
+        tmp_path, journal, broker, extra_env={"POSITION_STATE_PATH": str(ps)}
+    )
+    now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
+    assert runner.process_row(row, now_utc=now)
+    placed = [c for n, c in broker.calls if n == "place_equity_order"]
+    assert len(placed) == 2
+    assert placed[0]["side"] == Side.SELL
+    assert placed[1]["side"] == Side.BUY
+    assert placed[1]["symbol"] == "SQQQ"
+
+
+def test_live_flip_does_not_sell_when_buy_quote_missing(tmp_path, journal_rows):
+    journal = tmp_path / "alerts_journal.csv"
+    row = journal_rows["flip_to_sqqq"]
+    _write_journal_row(journal, row)
+    ps = tmp_path / "ps.json"
+    ps.write_text(json.dumps({"symbol": "TQQQ"}), encoding="utf-8")
+    broker = MockRobinhoodClient(
+        portfolio=PortfolioSnapshot(
+            total_value=Decimal("10000"),
+            cash=Decimal("10000"),
+            buying_power=Decimal("10000"),
+        ),
+        positions=[Position("TQQQ", Decimal("12"), average_buy_price=Decimal("70"))],
+        quotes={
+            "TQQQ": Quote("TQQQ", Decimal("71.95"), Decimal("72.05"), Decimal("72.00")),
+        },
+        place_state="filled",
+    )
+    runner = _live_runner(
+        tmp_path, journal, broker, extra_env={"POSITION_STATE_PATH": str(ps)}
+    )
     now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
     assert not runner.process_row(row, now_utc=now)
     assert broker.call_count("place_equity_order") == 0

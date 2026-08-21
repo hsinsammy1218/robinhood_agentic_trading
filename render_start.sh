@@ -20,7 +20,15 @@ ENGINE_DIR="$REPO_ROOT/vendor/tqqq-sqqq-alerts"
 
 mkdir -p "$DATA_DIR/logs"
 
-echo "[render_start] data_dir=$DATA_DIR poll=${POLL}s trading_env=${TRADING_ENV:-dry_run} auto_approve=${AUTO_APPROVE:-false}"
+# Shared journal/state so the watcher and executor always read/write the same files.
+export JOURNAL_CSV="${JOURNAL_CSV:-$DATA_DIR/alerts_journal.csv}"
+export POSITION_STATE_JSON="${POSITION_STATE_JSON:-$DATA_DIR/position_state.json}"
+export ALERTS_JOURNAL_PATH="${ALERTS_JOURNAL_PATH:-$JOURNAL_CSV}"
+export POSITION_STATE_PATH="${POSITION_STATE_PATH:-$POSITION_STATE_JSON}"
+export LOG_DIR="${LOG_DIR:-$DATA_DIR/logs}"
+export RUNNER_STATE_PATH="${RUNNER_STATE_PATH:-$DATA_DIR/logs/runner_state.json}"
+
+echo "[render_start] data_dir=$DATA_DIR journal=$JOURNAL_CSV poll=${POLL}s trading_env=${TRADING_ENV:-dry_run} auto_approve=${AUTO_APPROVE:-false}"
 
 if [ ! -f "$ENGINE_DIR/main.py" ]; then
   echo "[render_start] FATAL: signal engine missing at $ENGINE_DIR (did the git submodule check out?)" >&2

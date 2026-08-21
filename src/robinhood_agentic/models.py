@@ -63,6 +63,9 @@ class ParsedAlert:
     max_hold_date: str
     notes: str
     signal_quality: str = ""
+    # Optional journal column: instrument-correct TQQQ/SQQQ stop. Ignored unless
+    # it validates as a long stop versus the live ETF limit.
+    etf_stop_price: Optional[Decimal] = None
 
     @property
     def signal_stop_price(self) -> Optional[Decimal]:
