@@ -29,6 +29,7 @@ export AUTO_APPROVE="${AUTO_APPROVE:-true}"
 export ENABLE_REAL_MCP="${ENABLE_REAL_MCP:-false}"
 export ENABLE_REAL_MCP_ORDERS="${ENABLE_REAL_MCP_ORDERS:-false}"
 export POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-60}"
+export DRY_RUN="${DRY_RUN:-true}"
 
 if [[ -n "${PYTHON:-}" ]] && ! "$PYTHON" -c "import requests" >/dev/null 2>&1; then
   echo "[local_start] installing signal-engine deps into $PYTHON ..."

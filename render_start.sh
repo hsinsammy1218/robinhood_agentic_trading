@@ -22,6 +22,10 @@ POLL="${POLL_INTERVAL_SECONDS:-60}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_DIR="$REPO_ROOT/vendor/tqqq-sqqq-alerts"
 
+# Repo-root and vendored .env files (existing process env wins).
+# shellcheck disable=SC1091
+source "$REPO_ROOT/scripts/load_env.sh"
+
 resolve_python() {
   if [[ -n "${PYTHON:-}" ]]; then
     printf '%s\n' "$PYTHON"
@@ -56,6 +60,17 @@ if ! "$PYTHON" -c "import robinhood_agentic" >/dev/null 2>&1; then
   exit 1
 fi
 
+# So subprocesses like the KlickAnalytics `ka` CLI resolve from the same venv.
+_py_home="$(cd "$(dirname "$PYTHON")" && pwd)"
+export PATH="${_py_home}:$PATH"
+
+if [[ -z "${KLICKANALYTICS_CLI_API_KEY:-}" ]]; then
+  echo "[render_start] FATAL: KLICKANALYTICS_CLI_API_KEY is required for the signal watcher." >&2
+  echo "[render_start] Put it in a repo-root .env (see .env.example) or export it before starting." >&2
+  echo "[render_start] Do not loop without it: the watcher cannot fetch QQQ data or write the journal." >&2
+  exit 1
+fi
+
 mkdir -p "$DATA_DIR/logs"
 
 # Shared journal/state so the watcher and executor always read/write the same files.
@@ -66,7 +81,7 @@ export POSITION_STATE_PATH="${POSITION_STATE_PATH:-$POSITION_STATE_JSON}"
 export LOG_DIR="${LOG_DIR:-$DATA_DIR/logs}"
 export RUNNER_STATE_PATH="${RUNNER_STATE_PATH:-$DATA_DIR/logs/runner_state.json}"
 
-echo "[render_start] python=$PYTHON data_dir=$DATA_DIR journal=$JOURNAL_CSV poll=${POLL}s trading_env=${TRADING_ENV:-dry_run} auto_approve=${AUTO_APPROVE:-false}"
+echo "[render_start] python=$PYTHON data_dir=$DATA_DIR journal=$JOURNAL_CSV poll=${POLL}s trading_env=${TRADING_ENV:-dry_run} auto_approve=${AUTO_APPROVE:-false} klick_api_key=set"
 
 if [ ! -f "$ENGINE_DIR/main.py" ]; then
   echo "[render_start] FATAL: signal engine missing at $ENGINE_DIR (did the git submodule check out?)" >&2
