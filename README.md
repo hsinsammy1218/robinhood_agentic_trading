@@ -46,9 +46,9 @@ latches enable `McpBrokerClient`.
 
 ```bash
 git submodule update --init --recursive
-cp -n .env.example .env   # then set KLICKANALYTICS_CLI_API_KEY
-# Uses repo .venv/bin/python when present (Linux images often have python3, not python).
-DATA_DIR=./runtime bash scripts/local_start.sh   # dry-run watcher + executor loop
+test -f .env || cp .env.example .env
+# Set KLICKANALYTICS_CLI_API_KEY in .env (one line, not a shell command).
+DATA_DIR=./runtime bash scripts/local_start.sh
 ```
 
 ## Package layout

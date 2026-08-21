@@ -66,8 +66,13 @@ export PATH="${_py_home}:$PATH"
 
 if [[ -z "${KLICKANALYTICS_CLI_API_KEY:-}" ]]; then
   echo "[render_start] FATAL: KLICKANALYTICS_CLI_API_KEY is required for the signal watcher." >&2
-  echo "[render_start] Put it in a repo-root .env (see .env.example) or export it before starting." >&2
-  echo "[render_start] Do not loop without it: the watcher cannot fetch QQQ data or write the journal." >&2
+  if [[ -f "$REPO_ROOT/.env" ]]; then
+    echo "[render_start] Found $REPO_ROOT/.env but that variable is empty." >&2
+    echo "[render_start] Fill the KLICKANALYTICS_CLI_API_KEY= line in that file, then re-run." >&2
+  else
+    echo "[render_start] Create $REPO_ROOT/.env from .env.example and set KLICKANALYTICS_CLI_API_KEY." >&2
+  fi
+  echo "[render_start] Export also works: KLICKANALYTICS_CLI_API_KEY=... DATA_DIR=./runtime bash scripts/local_start.sh" >&2
   exit 1
 fi
 
@@ -91,9 +96,19 @@ fi
 run_cycle() {
   # 1) Produce/refresh signals. --market-hours-only makes this a no-op when the
   #    market is closed, so the loop can poll frequently without wasting API quota.
-  (
-    cd "$ENGINE_DIR" && "$PYTHON" main.py --no-technical --market-hours-only
-  ) || echo "[render_start] signal engine run failed (continuing)" >&2
+  local engine_out engine_rc=0
+  engine_out="$(
+    cd "$ENGINE_DIR" && "$PYTHON" main.py --no-technical --market-hours-only 2>&1
+  )" || engine_rc=$?
+  printf '%s\n' "$engine_out"
+  if [[ "$engine_rc" -ne 0 ]]; then
+    if grep -qiE 'monthly_cli_limit_reached|Monthly CLI usage limit reached' <<<"$engine_out"; then
+      echo "[render_start] FATAL: KlickAnalytics monthly CLI quota is exhausted." >&2
+      echo "[render_start] The watcher cannot fetch QQQ until the quota resets (next calendar month) or the plan is upgraded." >&2
+      exit 1
+    fi
+    echo "[render_start] signal engine run failed (continuing)" >&2
+  fi
 
   # 2) Validate + size + (auto)execute the latest journal row. Deduped via
   #    runner_state.json, so re-runs on an unchanged journal are safe no-ops.
