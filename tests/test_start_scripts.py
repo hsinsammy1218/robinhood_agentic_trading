@@ -85,8 +85,8 @@ def test_render_start_once_uses_venv_python_and_runs_executor(tmp_path):
             "AUTO_APPROVE": "true",
             "POLL_INTERVAL_SECONDS": "1",
             "DRY_RUN": "true",
-            # Present so startup does not fail-fast; the CLI call itself may still fail.
-            "KLICKANALYTICS_CLI_API_KEY": "test-not-a-real-key",
+            # Skip watcher so this test never spends KlickAnalytics quota.
+            "SKIP_SIGNAL_ENGINE": "true",
         },
         timeout=30,
     )
@@ -95,5 +95,29 @@ def test_render_start_once_uses_venv_python_and_runs_executor(tmp_path):
     assert f"python={python}" in combined or "python=" in combined
     assert "FATAL: cannot import robinhood_agentic" not in combined
     assert "FATAL: KLICKANALYTICS_CLI_API_KEY is required" not in combined
+    assert "SKIP_SIGNAL_ENGINE=true" in combined
+    assert "not calling KlickAnalytics" in combined
     assert result.returncode == 0
     assert "broker-assistant run failed" not in combined
+
+
+def test_render_start_skip_signal_engine_does_not_require_klick_key(tmp_path):
+    python = REPO / ".venv" / "bin" / "python"
+    if not python.is_file():
+        python = Path(os.environ.get("PYTHON", "python3"))
+    result = _run_start(
+        {
+            "PYTHON": str(python),
+            "DATA_DIR": str(tmp_path / "data"),
+            "RENDER_START_ONCE": "1",
+            "SKIP_SIGNAL_ENGINE": "true",
+            "KLICKANALYTICS_CLI_API_KEY": "",
+            "TRADING_ENV": "dry_run",
+            "AUTO_APPROVE": "true",
+        },
+        timeout=30,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0
+    assert "FATAL: KLICKANALYTICS_CLI_API_KEY is required" not in combined
+    assert "not calling KlickAnalytics" in combined

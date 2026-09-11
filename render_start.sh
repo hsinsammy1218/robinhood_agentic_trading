@@ -64,7 +64,15 @@ fi
 _py_home="$(cd "$(dirname "$PYTHON")" && pwd)"
 export PATH="${_py_home}:$PATH"
 
-if [[ -z "${KLICKANALYTICS_CLI_API_KEY:-}" ]]; then
+# When true, never invoke the vendored signal engine (no `ka` / KlickAnalytics calls).
+# Use this to protect monthly CLI quota. Executor-only mode still reads an existing journal.
+SKIP_SIGNAL_ENGINE="$(echo "${SKIP_SIGNAL_ENGINE:-false}" | tr '[:upper:]' '[:lower:]')"
+case "$SKIP_SIGNAL_ENGINE" in
+  1|true|yes|y|on) SKIP_SIGNAL_ENGINE=true ;;
+  *) SKIP_SIGNAL_ENGINE=false ;;
+esac
+
+if [[ "$SKIP_SIGNAL_ENGINE" != "true" && -z "${KLICKANALYTICS_CLI_API_KEY:-}" ]]; then
   echo "[render_start] FATAL: KLICKANALYTICS_CLI_API_KEY is required for the signal watcher." >&2
   if [[ -f "$REPO_ROOT/.env" ]]; then
     echo "[render_start] Found $REPO_ROOT/.env but that variable is empty." >&2
@@ -72,7 +80,7 @@ if [[ -z "${KLICKANALYTICS_CLI_API_KEY:-}" ]]; then
   else
     echo "[render_start] Create $REPO_ROOT/.env from .env.example and set KLICKANALYTICS_CLI_API_KEY." >&2
   fi
-  echo "[render_start] Export also works: KLICKANALYTICS_CLI_API_KEY=... DATA_DIR=./runtime bash scripts/local_start.sh" >&2
+  echo "[render_start] Or set SKIP_SIGNAL_ENGINE=true to run the executor only (no KlickAnalytics usage)." >&2
   exit 1
 fi
 
@@ -86,32 +94,44 @@ export POSITION_STATE_PATH="${POSITION_STATE_PATH:-$POSITION_STATE_JSON}"
 export LOG_DIR="${LOG_DIR:-$DATA_DIR/logs}"
 export RUNNER_STATE_PATH="${RUNNER_STATE_PATH:-$DATA_DIR/logs/runner_state.json}"
 
-echo "[render_start] python=$PYTHON data_dir=$DATA_DIR journal=$JOURNAL_CSV poll=${POLL}s trading_env=${TRADING_ENV:-dry_run} auto_approve=${AUTO_APPROVE:-false} klick_api_key=set"
+_klick_status="set"
+if [[ "$SKIP_SIGNAL_ENGINE" == "true" ]]; then
+  _klick_status="skipped"
+elif [[ -z "${KLICKANALYTICS_CLI_API_KEY:-}" ]]; then
+  _klick_status="missing"
+fi
+echo "[render_start] python=$PYTHON data_dir=$DATA_DIR journal=$JOURNAL_CSV poll=${POLL}s trading_env=${TRADING_ENV:-dry_run} auto_approve=${AUTO_APPROVE:-false} skip_signal_engine=$SKIP_SIGNAL_ENGINE klick_api_key=$_klick_status"
 
-if [ ! -f "$ENGINE_DIR/main.py" ]; then
+if [[ "$SKIP_SIGNAL_ENGINE" != "true" && ! -f "$ENGINE_DIR/main.py" ]]; then
   echo "[render_start] FATAL: signal engine missing at $ENGINE_DIR (did the git submodule check out?)" >&2
   exit 1
 fi
 
 run_cycle() {
-  # 1) Produce/refresh signals. --market-hours-only makes this a no-op when the
-  #    market is closed, so the loop can poll frequently without wasting API quota.
-  local engine_out engine_rc=0
-  engine_out="$(
-    cd "$ENGINE_DIR" && "$PYTHON" main.py --no-technical --market-hours-only 2>&1
-  )" || engine_rc=$?
-  printf '%s\n' "$engine_out"
-  if [[ "$engine_rc" -ne 0 ]]; then
-    if grep -qiE 'monthly_cli_limit_reached|Monthly CLI usage limit reached' <<<"$engine_out"; then
-      echo "[render_start] FATAL: KlickAnalytics monthly CLI quota is exhausted." >&2
-      echo "[render_start] The watcher cannot fetch QQQ until the quota resets (next calendar month) or the plan is upgraded." >&2
-      exit 1
+  # 1) Produce/refresh signals (unless SKIP_SIGNAL_ENGINE=true to protect CLI quota).
+  if [[ "$SKIP_SIGNAL_ENGINE" == "true" ]]; then
+    echo "[render_start] SKIP_SIGNAL_ENGINE=true — not calling KlickAnalytics / signal engine."
+  else
+    # --market-hours-only makes this a no-op when the market is closed, so the
+    # loop can poll frequently without wasting API quota outside the session.
+    local engine_out engine_rc=0
+    engine_out="$(
+      cd "$ENGINE_DIR" && "$PYTHON" main.py --no-technical --market-hours-only 2>&1
+    )" || engine_rc=$?
+    printf '%s\n' "$engine_out"
+    if [[ "$engine_rc" -ne 0 ]]; then
+      if grep -qiE 'monthly_cli_limit_reached|Monthly CLI usage limit reached' <<<"$engine_out"; then
+        echo "[render_start] FATAL: KlickAnalytics monthly CLI quota is exhausted." >&2
+        echo "[render_start] Set SKIP_SIGNAL_ENGINE=true (or suspend this worker) to stop burning quota." >&2
+        exit 1
+      fi
+      echo "[render_start] signal engine run failed (continuing)" >&2
     fi
-    echo "[render_start] signal engine run failed (continuing)" >&2
   fi
 
   # 2) Validate + size + (auto)execute the latest journal row. Deduped via
   #    runner_state.json, so re-runs on an unchanged journal are safe no-ops.
+  #    Does not call KlickAnalytics.
   "$PYTHON" -m robinhood_agentic --once \
     || echo "[render_start] broker-assistant run failed (continuing)" >&2
 }
