@@ -143,20 +143,22 @@ services — so the audit log and `runner_state` dedup fingerprint would be lost
 - Supabase — `audit_events` table (see `supabase/audit_events.sql`); `SUPABASE_URL` and
   `SUPABASE_SERVICE_ROLE_KEY` set as Render secrets.
 
-**Dashboard secrets** (do not commit): `ROBINHOOD_ACCOUNT_NUMBER`,
-`ROBINHOOD_MCP_AUTHORIZATION`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
-optional `KLICKANALYTICS_CLI_API_KEY` / `POLYGON_API_KEY`, optional
-`DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
-
 **Market data providers** (signal engine, via `MARKET_DATA_PROVIDER`):
 
-| Value | When to use |
-|-------|-------------|
-| `yahoo` (Render default) | Free unblock while KlickAnalytics monthly quota is exhausted |
-| `polygon` | Recommended paid replacement (~$29 Starter) for unlimited daily+hourly aggregates |
-| `klickanalytics` | Existing CLI; keep only if monthly quota covers the poll loop |
+| Value | Real-time? | When to use |
+|-------|------------|-------------|
+| `alpaca` + `ALPACA_DATA_FEED=sip` (Render default) | Yes (~$99) | Cheapest real-time option from the comparison page |
+| `polygon` (Stocks Advanced) | Yes (~$199) | Alternative real-time aggregates + websockets |
+| `klickanalytics` | Plan-dependent | Existing CLI; tight monthly quota under a 60s poll |
+| `yahoo` | No (delayed) | Only with `MARKET_DATA_REALTIME=false` |
 
-Comparison source: [realtime stock data APIs](https://www.timestored.com/data/realtime-stock-data-apis).
+`MARKET_DATA_REALTIME=true` (default) rejects delayed backends. Comparison source: [realtime stock data APIs](https://www.timestored.com/data/realtime-stock-data-apis).
+
+**Dashboard secrets** (do not commit): `ROBINHOOD_ACCOUNT_NUMBER`,
+`ROBINHOOD_MCP_AUTHORIZATION`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
+`ALPACA_API_KEY` / `ALPACA_API_SECRET` (for real-time default), optional
+`POLYGON_API_KEY` / `KLICKANALYTICS_CLI_API_KEY`, optional
+`DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
 
 **Ops notes**
 
