@@ -143,9 +143,22 @@ services — so the audit log and `runner_state` dedup fingerprint would be lost
 - Supabase — `audit_events` table (see `supabase/audit_events.sql`); `SUPABASE_URL` and
   `SUPABASE_SERVICE_ROLE_KEY` set as Render secrets.
 
+**Market data providers** (signal engine, via `MARKET_DATA_PROVIDER`):
+
+| Value | Real-time? | When to use |
+|-------|------------|-------------|
+| `alpaca` + `ALPACA_DATA_FEED=sip` (Render default) | Yes (~$99) | Cheapest real-time option from the comparison page |
+| `polygon` (Stocks Advanced) | Yes (~$199) | Alternative real-time aggregates + websockets |
+| `klickanalytics` | Plan-dependent | Existing CLI; tight monthly quota under a 60s poll |
+| `yahoo` | No (delayed) | Only with `MARKET_DATA_REALTIME=false` |
+
+`MARKET_DATA_REALTIME=true` (default) rejects delayed backends. Comparison source: [realtime stock data APIs](https://www.timestored.com/data/realtime-stock-data-apis).
+
 **Dashboard secrets** (do not commit): `ROBINHOOD_ACCOUNT_NUMBER`,
 `ROBINHOOD_MCP_AUTHORIZATION`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
-`KLICKANALYTICS_CLI_API_KEY`, optional `DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
+`ALPACA_API_KEY` / `ALPACA_API_SECRET` (for real-time default), optional
+`POLYGON_API_KEY` / `KLICKANALYTICS_CLI_API_KEY`, optional
+`DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
 
 **Ops notes**
 
@@ -154,7 +167,7 @@ services — so the audit log and `runner_state` dedup fingerprint would be lost
 - Refresh MCP auth with `scripts/robinhood_mcp_login.py` and update the Render secret when the
   Bearer token expires.
 - Signal-engine updates: `git submodule update --remote vendor/tqqq-sqqq-alerts`.
-
+- After changing `MARKET_DATA_PROVIDER` on Render, manually deploy (autoDeploy is off).
 ## Local checklist before testing live paths
 
 1. All test modules pass: `pytest tests/ -v`.

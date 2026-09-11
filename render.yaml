@@ -82,6 +82,16 @@ services:
       # ---- Signal engine behavior ----
       - key: DRY_RUN                   # signal engine: false = send Discord alerts
         value: "false"
+      # Real-time market data (not Yahoo / not Polygon Starter delayed).
+      # Alpaca SIP (~$99) is the cheapest real-time option on the comparison page.
+      # Polygon Stocks Advanced (~$199) also works with MARKET_DATA_PROVIDER=polygon.
+      # See https://www.timestored.com/data/realtime-stock-data-apis
+      - key: MARKET_DATA_PROVIDER
+        value: alpaca
+      - key: MARKET_DATA_REALTIME
+        value: "true"
+      - key: ALPACA_DATA_FEED
+        value: sip
 
       # ---- Secrets: set in the Render dashboard, NEVER commit these ----
       - key: ROBINHOOD_ACCOUNT_NUMBER
@@ -90,7 +100,13 @@ services:
         sync: false
       - key: ROBINHOOD_MCP_URL
         value: https://agent.robinhood.com/mcp/trading
+      - key: ALPACA_API_KEY
+        sync: false
+      - key: ALPACA_API_SECRET
+        sync: false
       - key: KLICKANALYTICS_CLI_API_KEY
+        sync: false
+      - key: POLYGON_API_KEY
         sync: false
       - key: DISCORD_WEBHOOK_URL
         sync: false
