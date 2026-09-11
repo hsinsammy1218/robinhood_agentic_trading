@@ -145,7 +145,18 @@ services — so the audit log and `runner_state` dedup fingerprint would be lost
 
 **Dashboard secrets** (do not commit): `ROBINHOOD_ACCOUNT_NUMBER`,
 `ROBINHOOD_MCP_AUTHORIZATION`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
-`KLICKANALYTICS_CLI_API_KEY`, optional `DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
+optional `KLICKANALYTICS_CLI_API_KEY` / `POLYGON_API_KEY`, optional
+`DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
+
+**Market data providers** (signal engine, via `MARKET_DATA_PROVIDER`):
+
+| Value | When to use |
+|-------|-------------|
+| `yahoo` (Render default) | Free unblock while KlickAnalytics monthly quota is exhausted |
+| `polygon` | Recommended paid replacement (~$29 Starter) for unlimited daily+hourly aggregates |
+| `klickanalytics` | Existing CLI; keep only if monthly quota covers the poll loop |
+
+Comparison source: [realtime stock data APIs](https://www.timestored.com/data/realtime-stock-data-apis).
 
 **Ops notes**
 
@@ -154,7 +165,7 @@ services — so the audit log and `runner_state` dedup fingerprint would be lost
 - Refresh MCP auth with `scripts/robinhood_mcp_login.py` and update the Render secret when the
   Bearer token expires.
 - Signal-engine updates: `git submodule update --remote vendor/tqqq-sqqq-alerts`.
-
+- After changing `MARKET_DATA_PROVIDER` on Render, manually deploy (autoDeploy is off).
 ## Local checklist before testing live paths
 
 1. All test modules pass: `pytest tests/ -v`.

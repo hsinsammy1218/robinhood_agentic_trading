@@ -82,6 +82,11 @@ services:
       # ---- Signal engine behavior ----
       - key: DRY_RUN                   # signal engine: false = send Discord alerts
         value: "false"
+      # Avoid KlickAnalytics monthly quota burn on the 60s poll loop.
+      # yahoo = free unblock; set polygon + POLYGON_API_KEY for production aggregates.
+      # See https://www.timestored.com/data/realtime-stock-data-apis
+      - key: MARKET_DATA_PROVIDER
+        value: yahoo
 
       # ---- Secrets: set in the Render dashboard, NEVER commit these ----
       - key: ROBINHOOD_ACCOUNT_NUMBER
@@ -91,6 +96,8 @@ services:
       - key: ROBINHOOD_MCP_URL
         value: https://agent.robinhood.com/mcp/trading
       - key: KLICKANALYTICS_CLI_API_KEY
+        sync: false
+      - key: POLYGON_API_KEY
         sync: false
       - key: DISCORD_WEBHOOK_URL
         sync: false
