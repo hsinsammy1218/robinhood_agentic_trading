@@ -127,6 +127,7 @@ def test_flip_resumes_pending_buy_on_next_poll(tmp_path, journal_rows):
     runner.state.pending_flip_buy_symbol = "SQQQ"
     runner.state.pending_flip_signal_id = "sig-flip-1"
     runner.state.pending_flip_row = dict(row)
+    runner.state.pending_flip_close_filled = True
     runner.state.last_fingerprint = alert_fingerprint(row)
 
     now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
@@ -135,8 +136,8 @@ def test_flip_resumes_pending_buy_on_next_poll(tmp_path, journal_rows):
     assert runner.state.pending_flip_buy_symbol == ""
 
 
-def test_flip_recovers_when_sell_already_done(tmp_path, journal_rows):
-    """Stranded flat account after a lost pending state still completes the buy."""
+def test_flip_without_persisted_close_does_not_open(tmp_path, journal_rows):
+    """An old FLIP journal row with no filled-close state must not open a position."""
     journal = tmp_path / "alerts_journal.csv"
     row = journal_rows["flip_to_sqqq"]
     _write_journal(journal, row)
@@ -155,11 +156,9 @@ def test_flip_recovers_when_sell_already_done(tmp_path, journal_rows):
     runner = _runner_with_broker(tmp_path, journal, broker)
     now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
 
-    assert runner.process_row(row, now_utc=now)
-    assert broker.call_count("place_equity_order") == 1
-    placed = [call for name, call in broker.calls if name == "place_equity_order"]
-    assert placed[0]["side"].value == "buy"
-    assert placed[0]["symbol"] == "SQQQ"
+    assert not runner.process_row(row, now_utc=now)
+    assert broker.call_count("place_equity_order") == 0
+    assert runner.state.pending_flip_buy_symbol == ""
 
 
 class _FlakyQuoteBroker(MockRobinhoodClient):
@@ -243,6 +242,7 @@ def test_run_once_skips_new_rows_while_flip_buy_pending(tmp_path, journal_rows):
     runner = _runner_with_broker(tmp_path, journal, broker)
     runner.state.pending_flip_buy_symbol = "SQQQ"
     runner.state.pending_flip_row = dict(flip_row)
+    runner.state.pending_flip_close_filled = True
 
     # Append a newer BUY row to the journal.
     with journal.open("a", encoding="utf-8", newline="") as handle:
@@ -475,20 +475,25 @@ def test_retry_does_not_duplicate_order_prepared(tmp_path, journal_rows):
     now = datetime(2026, 6, 30, 20, 0, 0, tzinfo=timezone.utc)
     orders_path = tmp_path / "logs" / ORDERS_LOG
 
-    with pytest.raises(RuntimeError, match="transient place failure"):
-        runner.process_row(row, now_utc=now)
+    assert not runner.process_row(row, now_utc=now)
     prepared = [
         e for e in read_jsonl(orders_path) if e["event_type"] == "order_prepared"
     ]
     assert len(prepared) == 1
-    assert runner.state.inflight_fingerprint == alert_fingerprint(row)
+    assert runner.state.in_flight is not None
+    first_ref = runner.state.in_flight.ref_id
+    assert broker.call_count("place_equity_order") == 1
 
-    assert runner.process_row(row, now_utc=now)
+    assert not runner.process_row(row, now_utc=now)
     prepared = [
         e for e in read_jsonl(orders_path) if e["event_type"] == "order_prepared"
     ]
     assert len(prepared) == 1
-    assert broker.call_count("place_equity_order") == 2
+    assert broker.call_count("place_equity_order") == 1
+    assert runner.run_once(now_utc=now) is False
+    assert broker.call_count("place_equity_order") == 1
+    assert runner.state.in_flight is not None
+    assert runner.state.in_flight.ref_id == first_ref
 
 
 def test_missing_journal_is_noop(tmp_path):

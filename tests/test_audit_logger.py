@@ -174,6 +174,46 @@ def test_logging_failure_marks_unhealthy(tmp_path, monkeypatch):
         logger.assert_logging_healthy()
 
 
+def test_logging_failure_during_placement_attempt_blocks_live_submit(mock_broker):
+    settings = load_settings({"TRADING_ENV": "live"})
+
+    class BoomOnAttempt:
+        def append(self, category, envelope):
+            if envelope.get("event_type") == "order_placement_attempted":
+                raise OSError("disk full")
+
+    logger = AuditLogger(
+        log_dir="/unused", run_id="run-live", environment="live", backend=BoomOnAttempt()
+    )
+    executor = Executor(
+        settings=settings, broker=mock_broker, logger=logger, account_number="RH-AGENTIC-TEST"
+    )
+    draft = OrderDraft(
+        symbol="TQQQ",
+        side=Side.BUY,
+        quantity=10,
+        limit_price=Decimal("72"),
+        stop_loss=Decimal("66"),
+        take_profit=Decimal("82"),
+        account_value=Decimal("10000"),
+        allocation_pct=Decimal("0.072"),
+        signal=Signal.BUY,
+        confidence=88,
+        regime="trend_up",
+        reason="x",
+    )
+    passed = ValidationResult(ok=True, checks=[], violations=[])
+    with pytest.raises(LoggingUnavailableError):
+        executor.submit_order(
+            draft=draft,
+            signal_id="sig-1",
+            validation_result=passed,
+            ref_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        )
+    assert mock_broker.call_count("place_equity_order") == 0
+    assert not logger.is_healthy()
+
+
 def test_logging_failure_blocks_live_submit(tmp_path, monkeypatch, mock_broker):
     settings = load_settings({"TRADING_ENV": "live"})
     logger = AuditLogger(log_dir=tmp_path / "logs", run_id="run-live", environment="live")

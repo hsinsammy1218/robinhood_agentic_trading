@@ -27,6 +27,7 @@ from .models import (
     Signal,
     ValidationResult,
 )
+from .order_state import AmbiguousOrderSubmitError, classify_place_exception
 from .run_context import new_signal_id
 
 
@@ -125,8 +126,9 @@ class Executor:
             side=side,
             quantity=quantity,
             limit_price=Decimal(limit_price),
-            stop_loss=stop_loss if stop_loss is not None else alert.stop_loss,
-            take_profit=take_profit if take_profit is not None else alert.take_profit,
+            # Do not fall back to journal QQQ stop/TP; only ETF prices belong here.
+            stop_loss=stop_loss,
+            take_profit=take_profit,
             account_value=portfolio.total_value,
             allocation_pct=allocation_pct,
             signal=alert.signal,
@@ -177,6 +179,8 @@ class Executor:
         draft: OrderDraft,
         signal_id: str,
         validation_result: ValidationResult,
+        ref_id: Optional[str] = None,
+        execution_key: str = "",
     ) -> OrderResult:
         if not validation_result.ok:
             raise OrderRejectedError(
@@ -188,9 +192,10 @@ class Executor:
                 f"Order type {draft.order_type!r} is not allowed; limit orders only."
             )
 
-        # Live trading requires a healthy audit trail.
         if self.settings.is_live:
             self.logger.assert_logging_healthy()
+            if not (ref_id or "").strip():
+                raise OrderRejectedError("Live order placement requires a stable ref_id.")
 
         order_type = draft.order_type
 
@@ -208,6 +213,7 @@ class Executor:
             }
         )
 
+        placement_attempted = False
         try:
             review = self.broker.review_equity_order(
                 account_number=self.account_number,
@@ -217,13 +223,19 @@ class Executor:
                 quantity=draft.quantity,
                 limit_price=draft.limit_price,
             )
-            submit_event = dict(ctx)
-            submit_event["raw_payload_redacted"] = {
+            attempt_event = dict(ctx)
+            attempt_event["raw_payload_redacted"] = {
                 "order_checks": review.order_checks,
                 "market_data_disclosure": review.market_data_disclosure,
+                "ref_id": ref_id,
+                "execution_key": execution_key,
+                "stage": "placement_attempt",
             }
-            self.logger.log_order_submitted(submit_event)
+            self.logger.log_order_placement_attempted(attempt_event, strict=True)
+            if self.settings.is_live:
+                self.logger.assert_logging_healthy()
 
+            placement_attempted = True
             result = self.broker.place_equity_order(
                 account_number=self.account_number,
                 symbol=draft.symbol,
@@ -231,11 +243,33 @@ class Executor:
                 order_type=order_type,
                 quantity=draft.quantity,
                 limit_price=draft.limit_price,
+                ref_id=ref_id,
             )
         except Exception as exc:  # noqa: BLE001 - log then re-raise
             err = dict(ctx)
+            err["raw_payload_redacted"] = {
+                "ref_id": ref_id,
+                "execution_key": execution_key,
+                "placement_attempted": placement_attempted,
+            }
             self.logger.log_error(err, exc)
+            if placement_attempted and classify_place_exception(exc) == "ambiguous":
+                raise AmbiguousOrderSubmitError(
+                    str(exc),
+                    ref_id=ref_id or "",
+                    execution_key=execution_key,
+                ) from exc
             raise
+
+        submit_event = dict(ctx)
+        submit_event["order_id"] = result.order_id
+        submit_event["raw_payload_redacted"] = {
+            "broker_state": result.state,
+            "ref_id": result.ref_id or ref_id,
+            "filled_quantity": result.filled_quantity,
+            "stage": "broker_accepted",
+        }
+        self.logger.log_order_submitted(submit_event)
 
         result_event = dict(ctx)
         result_event["order_id"] = result.order_id

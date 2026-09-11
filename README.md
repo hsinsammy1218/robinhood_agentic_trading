@@ -1,11 +1,12 @@
 # robinhood_agentic_trading
 
-Broker-assistant and risk-check layer for the [`tqqq-sqqq-alerts`](../tqqq-sqqq-alerts) signal engine.
+Broker-assistant and risk-check layer for the vendored [`tqqq-sqqq-alerts`](vendor/tqqq-sqqq-alerts) signal engine.
 
-The Python bot in `tqqq-sqqq-alerts` is the **strategy engine** and remains alert-only. This
-project is the **broker-assistant**: it consumes the bot's BUY / SELL / FLIP / CASH signals,
-validates them against hard risk rules, sizes positions, auto-approves when configured, and
-records a production-grade audit trail.
+`vendor/tqqq-sqqq-alerts` is the **watcher / strategy engine**: it scores QQQ and writes
+BUY / SELL / FLIP / CASH rows to `alerts_journal.csv`. This project is the **Robinhood
+executor**: it reads those rows, validates risk, sizes TQQQ/SQQQ, and places limit orders.
+
+The watcher never talks to Robinhood. This package never decides TQQQ vs SQQQ vs cash.
 
 ## Current status
 
@@ -29,14 +30,26 @@ TQQQ, SQQQ, and cash only. No margin, options, crypto, futures, market orders, o
 ## Architecture
 
 ```
-tqqq-sqqq-alerts (signals)  ->  robinhood_agentic (validate + size + approve + log)  ->  Robinhood MCP
-        |                                   |                                              |
-  alerts_journal.csv                  audit_logger.py  ->  /var/data/logs/*.jsonl     (live on Render)
-  position_state.json                                      + Supabase audit_events
+vendor/tqqq-sqqq-alerts (watcher)  ->  robinhood_agentic (size + risk + execute)  ->  Robinhood MCP
+        |                                          |                                      |
+  alerts_journal.csv                         audit_logger.py  ->  /var/data/logs/*.jsonl
+  position_state.json                                             + Supabase audit_events
 ```
+
+Journal `stop_price` values are **QQQ reference levels**. Live TQQQ/SQQQ entries are sized
+with an executable long stop: optional journal `etf_stop_price` if it is below the live ETF
+limit, otherwise `live_etf_limit * (1 - STOP_LOSS_PCT)` (default 8%, matching the watcher).
+That is not a QQQ-dollar or 3x conversion.
 
 Locally, the default broker is `MockRobinhoodClient` (in-memory, no network). On Render, live
 latches enable `McpBrokerClient`.
+
+```bash
+git submodule update --init --recursive
+test -f .env || cp .env.example .env
+# Set KLICKANALYTICS_CLI_API_KEY in .env (one line, not a shell command).
+DATA_DIR=./runtime bash scripts/local_start.sh
+```
 
 ## Package layout
 
@@ -46,6 +59,7 @@ latches enable `McpBrokerClient`.
 - `src/robinhood_agentic/log_backend.py` — JSONL and Supabase persistence backends.
 - `src/robinhood_agentic/redaction.py` — strips secrets before writing logs.
 - `src/robinhood_agentic/run_context.py` — `run_id` / `signal_id` / environment helpers.
+- `src/robinhood_agentic/etf_stops.py` — executable TQQQ/SQQQ long stops for sizing.
 - `src/robinhood_agentic/signals.py` — parse journal rows into signals and trade intents.
 - `src/robinhood_agentic/freshness.py` — same-day (US/Eastern) staleness check.
 - `src/robinhood_agentic/position_state.py` — reconcile bot memory vs broker holdings.

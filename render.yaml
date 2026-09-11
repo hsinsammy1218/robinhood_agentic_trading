@@ -78,8 +78,16 @@ services:
         value: "0.20"
       - key: MAX_RISK_PCT
         value: "0.01"
+      # Same percentage the signal engine uses on QQQ; applied to the live ETF quote
+      # for executable long stops (not a QQQ-dollar conversion).
+      - key: STOP_LOSS_PCT
+        value: "0.08"
 
       # ---- Signal engine behavior ----
+      # Skip the vendored watcher so this worker never calls KlickAnalytics CLI.
+      # Set to "false" only when you have CLI quota and want live QQQ signals again.
+      - key: SKIP_SIGNAL_ENGINE
+        value: "true"
       - key: DRY_RUN                   # signal engine: false = send Discord alerts
         value: "false"
 

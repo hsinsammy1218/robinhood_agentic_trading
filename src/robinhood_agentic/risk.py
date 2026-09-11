@@ -57,6 +57,8 @@ def validate_trade(
     quantity: Optional[int] = None,
     limit_price: Optional[Decimal] = None,
     stale_exempt: bool = False,
+    require_executable_stop: bool = False,
+    executable_stop: Optional[Decimal] = None,
     logger=None,
     log_context: Optional[dict] = None,
 ) -> ValidationResult:
@@ -182,6 +184,36 @@ def validate_trade(
             f"Confidence {alert.confidence} < {settings.min_confidence_to_trade}.",
             code="confidence_below_threshold",
         )
+
+    # 5b. Executable ETF stop required for live entries. Journal QQQ stops are not usable.
+    if require_executable_stop:
+        from .sizing import InvalidStopError, assert_valid_long_stop
+
+        if executable_stop is None:
+            record(
+                "executable_stop",
+                False,
+                "Live entry requires an instrument-correct ETF stop; journal signal stops are QQQ-denominated and cannot be used.",
+                code="missing_executable_stop",
+            )
+        elif limit_price is not None:
+            try:
+                assert_valid_long_stop(limit_price, Decimal(executable_stop))
+                record("executable_stop", True, "Executable ETF stop produces positive risk-per-share.")
+            except InvalidStopError as exc:
+                record(
+                    "executable_stop",
+                    False,
+                    str(exc),
+                    code="invalid_executable_stop",
+                )
+        else:
+            record(
+                "executable_stop",
+                False,
+                "Live entry is missing a limit price to validate the ETF stop against.",
+                code="invalid_executable_stop",
+            )
 
     # 6. Event-risk blackout (blocks new entries while flat).
     blackout = blackout_active or alert.blackout_in_notes

@@ -50,3 +50,11 @@ class BrokerClient(Protocol):
         limit_price: Decimal,
         ref_id: Optional[str] = None,
     ) -> OrderResult: ...
+
+    def get_equity_orders(
+        self,
+        account_number: str,
+        *,
+        order_id: Optional[str] = None,
+        ref_id: Optional[str] = None,
+    ) -> list[OrderResult]: ...

@@ -1,7 +1,7 @@
 """Parse the bot's journal rows into signals and concrete trade intents.
 
-The journal CSV (written by ``tqqq-sqqq-alerts/journal.py``) is the stable contract; we read its
-columns directly rather than importing the bot as a package.
+Journal ``stop_price`` is a QQQ reference level. Optional ``etf_stop_price`` is an
+instrument-correct TQQQ/SQQQ long stop consumed by execution sizing.
 
 FLIP semantics follow the bot exactly: on a reversal the bot sets the row's ``execution_symbol`` to
 the symbol it wants to switch *into* (``symbol = flip_to`` in ``strategy_decision.py``) and the
@@ -120,6 +120,7 @@ def parse_alert_row(row: dict) -> ParsedAlert:
         max_hold_date=(row.get("max_hold_date") or "").strip(),
         notes=(row.get("notes") or "").strip(),
         signal_quality=(row.get("signal_quality") or "").strip(),
+        etf_stop_price=_to_decimal(row.get("etf_stop_price")),
     )
 
 
