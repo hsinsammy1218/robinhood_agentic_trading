@@ -240,13 +240,13 @@ def test_http_mcp_transport_call_tool_uses_async_session(monkeypatch):
 
     class _FakeStreams:
         async def __aenter__(self):
-            return (object(), object(), None)
+            return (object(), object())
 
         async def __aexit__(self, *args):
             return False
 
     fake_mcp = SimpleNamespace(ClientSession=lambda *_a, **_k: _FakeSession())
-    fake_http = SimpleNamespace(streamablehttp_client=lambda *_a, **_k: _FakeStreams())
+    fake_http = SimpleNamespace(create_mcp_http_client=lambda **kw: _FakeStreams(), streamable_http_client=lambda url, http_client: _FakeStreams())
 
     monkeypatch.setitem(sys.modules, "mcp", fake_mcp)
     monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", fake_http)

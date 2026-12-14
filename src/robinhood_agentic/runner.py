@@ -752,15 +752,48 @@ def _position_state_dict(settings: Settings) -> Optional[dict]:
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
+    from .local_ops import explain_missing_journal, run_check_mcp, run_demo
+
     parser = argparse.ArgumentParser(description="Robinhood agentic trading runner")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--once",
         action="store_true",
-        help="Process the latest journal row once and exit (default: poll forever).",
+        help="Process pending journal rows once and exit (default: poll forever).",
+    )
+    mode.add_argument(
+        "--demo",
+        action="store_true",
+        help=(
+            "Isolated offline mock-broker sample using fixtures and temporary state. "
+            "Ignores inherited live flags and never places orders."
+        ),
+    )
+    mode.add_argument(
+        "--check-mcp",
+        action="store_true",
+        help=(
+            "User-initiated read-only connectivity check against the official Robinhood "
+            "MCP endpoint using env or login-helper cache auth. No orders; no secrets printed."
+        ),
     )
     args = parser.parse_args(argv)
 
+    if args.demo:
+        return run_demo()
+    if args.check_mcp:
+        try:
+            return run_check_mcp()
+        except Exception:
+            # Transport exceptions may contain private response data.
+            print("[check-mcp] Failed. Check network and Robinhood sign-in.", file=sys.stderr)
+            return 1
+
     settings = load_settings()
+    if not Path(settings.alerts_journal_path).exists():
+        print(explain_missing_journal(settings), file=sys.stderr)
+        return 2
+
     runner = AssistantRunner(settings)
     if args.once:
         runner.run_once()

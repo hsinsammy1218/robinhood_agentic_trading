@@ -2,30 +2,37 @@
 """Obtain a Robinhood MCP Bearer token for standalone runs (e.g. Render).
 
 Opens Robinhood's OAuth login in your browser, completes the MCP authorization
-code flow, then prints the value to set as ROBINHOOD_MCP_AUTHORIZATION.
+code flow, then caches auth materials locally with owner-only permissions.
+
+By default this script never prints access tokens or OAuth authorization URLs,
+and never logs raw HTTP failure bodies. Use ``--print-token`` / ``--print-auth-url``
+only when you intentionally need those values on a trusted terminal.
 
 Usage:
     python scripts/robinhood_mcp_login.py
-
-Copy the printed line into Render (or your local .env). The token expires;
-re-run this script and update Render when live MCP calls start failing auth.
+    python scripts/robinhood_mcp_login.py --check-ready
+    python scripts/robinhood_mcp_login.py --print-token
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import os
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlparse
 
-import httpx
+import httpx2 as httpx
+from mcp.shared.auth import AuthorizationCodeResult
 from mcp.client.auth import OAuthClientProvider, TokenStorage
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 from pydantic import AnyUrl
@@ -35,6 +42,7 @@ CALLBACK_PORT = 3030
 CALLBACK_PATH = "/callback"
 REDIRECT_URI = f"http://127.0.0.1:{CALLBACK_PORT}{CALLBACK_PATH}"
 CACHE_PATH = Path(__file__).resolve().parent / ".robinhood_mcp_oauth_cache.json"
+CACHE_FILE_MODE = 0o600
 
 _INIT_BODY = {
     "jsonrpc": "2.0",
@@ -48,8 +56,128 @@ _INIT_BODY = {
 }
 
 
+def write_secure_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON with owner-only (0o600) permissions."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, indent=2).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, CACHE_FILE_MODE)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, CACHE_FILE_MODE)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def format_mcp_init_failure(status_code: int) -> str:
+    """Build a failure message that never includes a raw response body."""
+
+    return f"MCP initialize failed after OAuth (HTTP {status_code})"
+
+
+def authorization_header_value(access_token: str) -> str:
+    return f"Bearer {access_token}"
+
+
+def success_lines(
+    *,
+    cache_path: Path,
+    expires_in: int | None,
+    has_refresh_token: bool,
+    print_token: bool,
+    access_token: str | None,
+) -> list[str]:
+    """Human-readable success output. Tokens appear only when ``print_token`` is set."""
+
+    lines = [
+        "[login] Authorization complete.",
+        f"[login] Auth cache updated at {cache_path} (owner-only permissions).",
+        "[login] Also set ROBINHOOD_ACCOUNT_NUMBER=<your agentic account>",
+    ]
+    if print_token:
+        if not access_token:
+            raise ValueError("print_token requested but no access token is available")
+        lines.extend(
+            [
+                "",
+                "Set this in Render (Environment) and in your local .env:",
+                f"ROBINHOOD_MCP_AUTHORIZATION={authorization_header_value(access_token)}",
+            ]
+        )
+    else:
+        lines.append(
+            "[login] Token not printed (default). Re-run with --print-token on a trusted terminal if needed."
+        )
+    if expires_in:
+        hours = expires_in // 3600
+        lines.append(
+            f"[login] Token expires in ~{hours}h ({expires_in}s). Re-run this script when auth fails."
+        )
+    if has_refresh_token:
+        lines.append(
+            "[login] Refresh token present in cache; Render cannot auto-refresh — re-run after expiry."
+        )
+    return lines
+
+
+def local_connection_ready(
+    cache_path: Path,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Report whether local MCP auth materials look present without network I/O.
+
+    Never returns secret values — only readiness booleans and non-sensitive hints.
+    """
+
+    source = os.environ if env is None else env
+    env_auth = (source.get("ROBINHOOD_MCP_AUTHORIZATION") or "").strip()
+    env_has_authorization = bool(env_auth)
+    account_configured = bool((source.get("ROBINHOOD_ACCOUNT_NUMBER") or "").strip())
+
+    cache_has_access_token = False
+    cache_has_client_info = False
+    cache_readable = False
+    if cache_path.exists():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            cache_readable = isinstance(raw, dict)
+            if cache_readable:
+                tokens = raw.get("tokens")
+                if isinstance(tokens, dict):
+                    token = tokens.get("access_token")
+                    cache_has_access_token = isinstance(token, str) and bool(token.strip())
+                cache_has_client_info = isinstance(raw.get("client_info"), dict)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            cache_readable = False
+
+    ready = env_has_authorization or cache_has_access_token
+    return {
+        "ready": ready,
+        "env_has_authorization": env_has_authorization,
+        "cache_has_access_token": cache_has_access_token,
+        "cache_has_client_info": cache_has_client_info,
+        "cache_readable": cache_readable,
+        "account_configured": account_configured,
+        "cache_path": str(cache_path),
+    }
+
+
 class FileTokenStorage(TokenStorage):
-    """Persist OAuth client registration between runs; tokens stay in memory."""
+    """Persist OAuth client registration and tokens with owner-only atomic writes."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -62,29 +190,81 @@ class FileTokenStorage(TokenStorage):
             return
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
             return
         if "client_info" in data:
-            self._client_info = OAuthClientInformationFull.model_validate(data["client_info"])
+            try:
+                self._client_info = OAuthClientInformationFull.model_validate(data["client_info"])
+            except Exception:
+                self._client_info = None
+        if "tokens" in data:
+            try:
+                self._tokens = OAuthToken.model_validate(data["tokens"])
+            except Exception:
+                self._tokens = None
 
-    async def _save_client_info(self) -> None:
-        if not self._client_info:
+    async def _save(self) -> None:
+        payload: dict[str, Any] = {}
+        if self._client_info is not None:
+            payload["client_info"] = self._client_info.model_dump(mode="json")
+        if self._tokens is not None:
+            payload["tokens"] = self._tokens.model_dump(mode="json")
+        if not payload:
             return
-        payload = {"client_info": self._client_info.model_dump(mode="json")}
-        self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_secure_json(self._path, payload)
+
+    def access_token_in_memory(self) -> str | None:
+        """Return the in-memory access token string, if any (never prints it)."""
+
+        if self._tokens is None:
+            return None
+        token = self._tokens.access_token
+        if isinstance(token, str) and token.strip():
+            return token.strip()
+        return None
 
     async def get_tokens(self) -> OAuthToken | None:
         return self._tokens
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
         self._tokens = tokens
+        await self._save()
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
         return self._client_info
 
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
         self._client_info = client_info
-        await self._save_client_info()
+        await self._save()
+
+
+def resolve_authorization_header(
+    cache_path: Path = CACHE_PATH,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return a Bearer Authorization header from env or cached tokens (in memory).
+
+    Preference order:
+    1. ``ROBINHOOD_MCP_AUTHORIZATION`` from ``env`` / process environment
+    2. Access token loaded into memory from the login helper cache file
+
+    Never prints or logs the resolved value.
+    """
+
+    source = os.environ if env is None else env
+    env_auth = (source.get("ROBINHOOD_MCP_AUTHORIZATION") or "").strip()
+    if env_auth:
+        return env_auth
+
+    storage = FileTokenStorage(cache_path)
+    token = storage.access_token_in_memory()
+    if not token:
+        return None
+    if token.lower().startswith("bearer "):
+        return token
+    return authorization_header_value(token)
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -94,13 +274,14 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         if "code" in query:
+            self.callback_data["iss"] = query.get("iss", [None])[0]
             self.callback_data["code"] = query["code"][0]
             self.callback_data["state"] = query.get("state", [None])[0]
             self.send_response(200)
             self.send_header("Content-type", "text/html")
             self.end_headers()
             self.wfile.write(
-                b"<html><body><h1>Robinhood MCP authorized</h1>"
+                b"<html><body><h1>Robinhood callback received</h1>"
                 b"<p>Return to the terminal. Do not refresh this page.</p></body></html>"
             )
             return
@@ -156,19 +337,54 @@ class CallbackServer:
         raise TimeoutError("Timed out waiting for Robinhood OAuth callback")
 
 
-async def _login() -> OAuthToken:
-    storage = FileTokenStorage(CACHE_PATH)
+def make_redirect_handler(
+    *,
+    print_auth_url: bool,
+    open_browser: Callable[[str], bool] | None = None,
+    log: Callable[[str], None] | None = None,
+) -> Callable[[str], Any]:
+    """Build the OAuth redirect handler used during interactive login."""
+
+    opener = open_browser or webbrowser.open
+    logger = log or (lambda message: print(message, file=sys.stderr))
+
+    async def redirect_handler(authorization_url: str) -> None:
+        logger("[login] Opening browser for Robinhood login...")
+        if print_auth_url:
+            logger(
+                "[login] If the browser does not open, visit the authorization URL "
+                "(printed because --print-auth-url was set):"
+            )
+            logger(authorization_url)
+        else:
+            logger(
+                "[login] Authorization URL not printed (default). "
+                "Re-run with --print-auth-url if the browser does not open."
+            )
+        opener(authorization_url)
+
+    return redirect_handler
+
+
+async def _login(
+    *,
+    cache_path: Path = CACHE_PATH,
+    print_auth_url: bool = False,
+    open_browser: Callable[[str], bool] | None = None,
+) -> OAuthToken:
+    storage = FileTokenStorage(cache_path)
     callback_server = CallbackServer()
     callback_server.start()
 
-    async def redirect_handler(authorization_url: str) -> None:
-        print("[login] Opening browser for Robinhood login...", file=sys.stderr)
-        print(f"[login] If the browser does not open, visit:\n{authorization_url}\n", file=sys.stderr)
-        webbrowser.open(authorization_url)
+    redirect_handler = make_redirect_handler(
+        print_auth_url=print_auth_url,
+        open_browser=open_browser,
+    )
 
-    async def callback_handler() -> tuple[str, str | None]:
+    async def callback_handler() -> AuthorizationCodeResult:
         print("[login] Waiting for browser redirect (do not refresh the success page)...", file=sys.stderr)
-        return await callback_server.wait_for_code()
+        code, state = await callback_server.wait_for_code()
+        return AuthorizationCodeResult(code=code, state=state, iss=callback_server.callback_data.get("iss"))
 
     oauth = OAuthClientProvider(
         server_url=MCP_URL,
@@ -195,9 +411,7 @@ async def _login() -> OAuthToken:
                 },
             )
             if response.status_code >= 400:
-                raise RuntimeError(
-                    f"MCP initialize failed after OAuth ({response.status_code}): {response.text[:500]}"
-                )
+                raise RuntimeError(format_mcp_init_failure(response.status_code))
     finally:
         callback_server.stop()
 
@@ -208,36 +422,85 @@ async def _login() -> OAuthToken:
 
 
 def _print_failure(exc: BaseException) -> None:
-    import traceback
-
-    if isinstance(exc, BaseExceptionGroup):
-        for sub in exc.exceptions:
-            _print_failure(sub)
-        return
-    print(f"[login] Failed: {exc}", file=sys.stderr)
-    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+    # SDK exceptions can contain response bodies, callback URLs or credentials.
+    print(
+        f"[login] Failed ({type(exc).__name__}). Check connection and retry sign-in.",
+        file=sys.stderr,
+    )
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Robinhood MCP OAuth login helper. By default does not print tokens or "
+            "authorization URLs."
+        )
+    )
+    parser.add_argument(
+        "--print-token",
+        action="store_true",
+        help="Print ROBINHOOD_MCP_AUTHORIZATION=Bearer … (off by default).",
+    )
+    parser.add_argument(
+        "--print-auth-url",
+        action="store_true",
+        help="Print the OAuth authorization URL if the browser may not open (off by default).",
+    )
+    parser.add_argument(
+        "--check-ready",
+        action="store_true",
+        help="Offline local readiness check for cached/env MCP auth (no network).",
+    )
+    parser.add_argument(
+        "--cache-path",
+        type=Path,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    cache_path = args.cache_path or CACHE_PATH
+
+    if args.check_ready:
+        status = local_connection_ready(cache_path)
+        # Safe summary only — never dump secrets.
+        print(
+            "[login] Local MCP connection readiness: "
+            f"{'ready' if status['ready'] else 'not ready'}"
+        )
+        print(
+            "[login] "
+            f"env_auth={status['env_has_authorization']} "
+            f"cache_token={status['cache_has_access_token']} "
+            f"cache_client={status['cache_has_client_info']} "
+            f"account={status['account_configured']} "
+            f"cache_readable={status['cache_readable']}"
+        )
+        return 0 if status["ready"] else 2
+
     print("[login] Stop any other running login scripts first (Ctrl+C).", file=sys.stderr)
     try:
-        tokens = asyncio.run(_login())
+        tokens = asyncio.run(
+            _login(
+                cache_path=cache_path,
+                print_auth_url=args.print_auth_url,
+            )
+        )
     except Exception as exc:
         _print_failure(exc)
         return 1
 
-    header_value = f"Bearer {tokens.access_token}"
-    print("\nSet this in Render (Environment) and in your local .env:\n")
-    print(f"ROBINHOOD_MCP_AUTHORIZATION={header_value}")
-    print("\nAlso set:")
-    print("ROBINHOOD_ACCOUNT_NUMBER=<your agentic account>")
-    if tokens.expires_in:
-        print(
-            f"\nToken expires in ~{tokens.expires_in // 3600}h ({tokens.expires_in}s). "
-            "Re-run this script when auth fails."
-        )
-    if tokens.refresh_token:
-        print("(Render cannot auto-refresh — re-run this script after expiry.)")
+    for line in success_lines(
+        cache_path=cache_path,
+        expires_in=tokens.expires_in,
+        has_refresh_token=bool(tokens.refresh_token),
+        print_token=args.print_token,
+        access_token=tokens.access_token,
+    ):
+        print(line)
     return 0
 
 

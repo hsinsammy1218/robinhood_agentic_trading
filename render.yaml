@@ -90,8 +90,6 @@ services:
         sync: false
       - key: ROBINHOOD_MCP_URL
         value: https://agent.robinhood.com/mcp/trading
-      - key: KLICKANALYTICS_CLI_API_KEY
-        sync: false
       - key: DISCORD_WEBHOOK_URL
         sync: false
       # Read-only GitHub PAT so Render can clone private tqqq_sqqq_alerts (skip if that repo is public).

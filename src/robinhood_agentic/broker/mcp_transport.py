@@ -72,15 +72,17 @@ class HttpMcpTransport:
     async def _call_tool_async(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
             from mcp import ClientSession
-            from mcp.client.streamable_http import streamablehttp_client
+            from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
         except ImportError as exc:
             raise McpTransportError(
                 "The 'mcp' package is required for HTTP MCP transport. "
                 "Install with: pip install mcp httpx"
             ) from exc
 
-        async with streamablehttp_client(self._url, headers=self._headers) as streams:
-            read_stream, write_stream, _ = streams
+        async with (
+            create_mcp_http_client(headers=self._headers) as client,
+            streamable_http_client(self._url, http_client=client) as (read_stream, write_stream),
+        ):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 result = await session.call_tool(name, arguments)

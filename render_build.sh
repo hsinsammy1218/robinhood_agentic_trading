@@ -58,6 +58,6 @@ echo "[render_build] signal engine OK at $ENGINE_DIR"
 pip install --upgrade pip
 pip install -r requirements.txt
 pip install -e .
-pip install -r "$ENGINE_DIR/requirements.txt"
+# Signal dependencies are installed from the root requirements.
 
 echo "[render_build] done"

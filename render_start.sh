@@ -31,8 +31,12 @@ while true; do
   # 1) Produce/refresh signals. --market-hours-only makes this a no-op when the
   #    market is closed, so the loop can poll frequently without wasting API quota.
   (
-    cd "$ENGINE_DIR" && python main.py --no-technical --market-hours-only
-  ) || echo "[render_start] signal engine run failed (continuing)" >&2
+    cd "$ENGINE_DIR" && python "$REPO_ROOT/signal_engine/main.py" --no-technical --market-hours-only
+  ) || {
+    echo "[render_start] signal engine failed, skipping broker cycle" >&2
+    sleep "$POLL"
+    continue
+  }
 
   # 2) Validate + size + (auto)execute the latest journal row. Deduped via
   #    runner_state.json, so re-runs on an unchanged journal are safe no-ops.

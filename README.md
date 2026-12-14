@@ -7,10 +7,28 @@ project is the **broker-assistant**: it consumes the bot's BUY / SELL / FLIP / C
 validates them against hard risk rules, sizes positions, auto-approves when configured, and
 records a production-grade audit trail.
 
-## Current status
+## Public market data
 
-**Deployed and running** as a Render Background Worker with durable state on a persistent disk
-and audit events mirrored to Supabase.
+Run from this checkout after installing requirements and initializing the pinned submodule.
+
+```sh
+git submodule update --init vendor/tqqq-sqqq-alerts
+.venv/bin/python signal_engine/main.py --health-check --dry-run
+```
+
+This checks Yahoo Finance history and indicators without submitting orders.
+Use this project's signal_engine/main.py entry point. Its configuration and entry
+point are adapted from the pinned strategy at 0a4948c. Review both on upgrades.
+The upstream standalone script has separate provider requirements.
+One year of regular-session daily and hourly data is requested through yfinance.
+Hourly bars are aggregated in UTC. Data can be delayed or unavailable, and
+signals may differ from the previous feed. No market data API key is required.
+The worker skips broker processing on signal errors.
+
+## Render configuration
+
+The blueprint below enables live orders and automatic approval. Verify deployment
+status separately. Local demo mode ignores these settings.
 
 | Piece | Where |
 |-------|--------|
@@ -19,8 +37,10 @@ and audit events mirrored to Supabase.
 | Audit trail | `LOG_BACKEND=dual` — local JSONL on disk **and** Supabase `audit_events` |
 | Trading mode | Live latches set in `render.yaml` (`TRADING_ENV=live`, MCP orders enabled, `AUTO_APPROVE=true`) |
 
-Secrets (`ROBINHOOD_*`, `SUPABASE_*`, market-data keys) live in the Render dashboard only. Local
-defaults remain dry-run / mock broker until you override them in `.env`.
+The CLI reads exported environment variables. It does not load .env automatically.
+The login cache is local, unencrypted, and owner-only. Never share it. The read-only
+check can use that cache. The trading runner still requires explicit environment
+authorization for real MCP access.
 
 ## Allowed instruments
 
@@ -81,16 +101,54 @@ re-persisted, but the logger marks itself unhealthy and live orders are blocked.
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate     # Windows
+source .venv/bin/activate          # macOS / Linux
+# .venv\Scripts\activate           # Windows
 pip install -r requirements.txt
 pip install -e .
+cp .env.example .env               # keep TRADING_ENV=dry_run for local work
+```
+
+### Missing journal (local)
+
+This repo does **not** ship `alerts_journal.csv`. The runner defaults to the sibling signal
+engine path:
+
+`ALERTS_JOURNAL_PATH=../tqqq-sqqq-alerts/alerts_journal.csv`
+`POSITION_STATE_PATH=../tqqq-sqqq-alerts/position_state.json`
+
+Locally you need either:
+
+1. A checkout of [`tqqq-sqqq-alerts`](../tqqq-sqqq-alerts) next to this repo that has written
+   those files, or
+2. Explicit paths in `.env` pointing at a journal / position-state pair you control.
+
+The `vendor/tqqq-sqqq-alerts` git submodule is for Render’s combined worker image; an empty
+submodule directory is normal until `git submodule update --init` on deploy. Without a journal,
+`python -m robinhood_agentic` / `--once` exits with setup guidance. Use `--demo` for an offline
+fixture sample that does not need the sibling journal.
+
+### Safe local commands
+
+```bash
+# Offline mock sample (temp state, fixture row, no orders — even if .env has live flags)
+python -m robinhood_agentic --demo
+
+# Optional: obtain / cache MCP auth locally (does not print tokens by default)
+python scripts/robinhood_mcp_login.py
+python scripts/robinhood_mcp_login.py --check-ready
+
+# User-initiated read-only MCP connectivity (official endpoint only; no orders; no secrets printed)
+# Requires ROBINHOOD_MCP_AUTHORIZATION or a login-helper cache. Do not run this in CI.
+python -m robinhood_agentic --check-mcp
 ```
 
 ## Running tests
 
 ```bash
-pytest tests/ -v
+.venv/bin/python -m pytest tests/ -v
 ```
+
+Tests are offline (fixtures / mocks only). They do not start OAuth or contact Robinhood.
 
 ## Full automation
 
@@ -105,12 +163,15 @@ pip install -r requirements.txt
 pip install -e .
 
 # 3. Verify tests
-pytest tests/ -v
+.venv/bin/python -m pytest tests/ -v
 
-# 4. Dry-run automation against the mock broker (safe)
+# 4. Offline demo (no journal required; never places orders)
+python -m robinhood_agentic --demo
+
+# 5. Dry-run automation against the mock broker (needs a real journal path)
 AUTO_APPROVE=true TRADING_ENV=dry_run python -m robinhood_agentic --once
 
-# 5. Live automation (real money — triple latch)
+# 6. Live automation (real money — triple latch)
 #    Set in .env:
 #      TRADING_ENV=live
 #      ENABLE_REAL_MCP=true
@@ -145,7 +206,7 @@ services — so the audit log and `runner_state` dedup fingerprint would be lost
 
 **Dashboard secrets** (do not commit): `ROBINHOOD_ACCOUNT_NUMBER`,
 `ROBINHOOD_MCP_AUTHORIZATION`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
-`KLICKANALYTICS_CLI_API_KEY`, optional `DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
+optional `DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
 
 **Ops notes**
 
@@ -157,7 +218,9 @@ services — so the audit log and `runner_state` dedup fingerprint would be lost
 
 ## Local checklist before testing live paths
 
-1. All test modules pass: `pytest tests/ -v`.
-2. Audit logger is healthy (`LOG_DIR` writable; Supabase env set if using `dual` / `supabase`).
-3. Live latches: `TRADING_ENV=live`, `ENABLE_REAL_MCP=true`, `ENABLE_REAL_MCP_ORDERS=true`.
-4. With `AUTO_APPROVE=false`, every order still needs an explicit `APPROVE` reply in chat.
+1. All test modules pass: `.venv/bin/python -m pytest tests/ -v`.
+2. Confirm the alerts journal exists (or use `--demo` only).
+3. Audit logger is healthy (`LOG_DIR` writable; Supabase env set if using `dual` / `supabase`).
+4. Optional read-only MCP check: `python -m robinhood_agentic --check-mcp` (user-initiated; not for CI).
+5. Live latches: `TRADING_ENV=live`, `ENABLE_REAL_MCP=true`, `ENABLE_REAL_MCP_ORDERS=true`.
+6. With `AUTO_APPROVE=false`, every order still needs an explicit `APPROVE` reply in chat.

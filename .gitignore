@@ -21,3 +21,8 @@ logs/*.jsonl
 # OS
 .DS_Store
 Thumbs.db
+
+# Local signal engine output
+logs/*.log*
+/alerts_journal.csv
+/position_state.json
