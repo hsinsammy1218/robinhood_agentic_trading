@@ -34,15 +34,18 @@ def _signal_label(draft: OrderDraft) -> str:
     return draft.signal.value
 
 
-def format_approval_block(draft: OrderDraft) -> str:
+def format_approval_block(draft: OrderDraft, *, preview: bool = False) -> str:
     """Render the approval request exactly in the required format."""
 
     side_word = "Buy" if draft.side == Side.BUY else "Sell"
     allocation_pct = (draft.allocation_pct * 100).quantize(Decimal("0.01"))
     stop = f"${draft.stop_loss}" if draft.stop_loss is not None else "n/a"
     take = f"${draft.take_profit}" if draft.take_profit is not None else "n/a"
+    heading = "Dry-run preview" if preview else "Approval required"
+    footer = ("Preview only. No order will be sent." if preview else
+              "Reply APPROVE to place the order or REJECT to cancel.")
     return (
-        "Approval required:\n"
+        f"{heading}:\n"
         f"Signal: {_signal_label(draft)}\n"
         f"Action: {side_word} {draft.quantity}\n"
         f"Ticker: {draft.symbol}\n"
@@ -51,7 +54,7 @@ def format_approval_block(draft: OrderDraft) -> str:
         f"Stop loss: {stop}\n"
         f"Take profit: {take}\n"
         f"Reason: {draft.reason}\n\n"
-        "Reply APPROVE to place the order or REJECT to cancel."
+        f"{footer}"
     )
 
 

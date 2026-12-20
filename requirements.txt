@@ -10,3 +10,4 @@ pandas>=2
 numpy>=1.26
 python-dotenv
 requests
+psycopg[binary]>=3.2.4,<4

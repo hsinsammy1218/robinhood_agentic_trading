@@ -11,8 +11,7 @@
 #
 # Deploy: push to GitHub, then in Render: New > Blueprint, select this repo.
 # Fill in the `sync: false` secrets in the dashboard before deploying.
-# Live trading is enabled below — run scripts/robinhood_mcp_login.py locally
-# to obtain ROBINHOOD_MCP_AUTHORIZATION for Render.
+# Dry-run worker only.
 services:
   - type: worker
     name: tqqq-agentic-trader
@@ -37,31 +36,33 @@ services:
       - key: POLL_INTERVAL_SECONDS
         value: "60"
 
-      # ---- Trading mode: LIVE (real orders via Robinhood MCP) ----
+      # ---- Trading mode: dry run only ----
       - key: TRADING_ENV
-        value: live
+        value: dry_run
       - key: ENABLE_REAL_MCP
-        value: "true"
+        value: "false"
       - key: ENABLE_REAL_MCP_ORDERS
-        value: "true"
+        value: "false"
       - key: AUTO_APPROVE
-        value: "true"
+        value: "false"
 
       # ---- Shared state: BOTH bots point at the same disk-backed files ----
       - key: ALERTS_JOURNAL_PATH       # broker-assistant reads
-        value: /var/data/alerts_journal.csv
-      - key: JOURNAL_CSV               # signal engine writes (same file)
-        value: /var/data/alerts_journal.csv
+        value: /var/data/dry_run/alerts_journal.csv
+      - key: JOURNAL_CSV               # signal engine writes (strategy only)
+        value: /var/data/dry_run/alerts_journal.csv
       - key: POSITION_STATE_PATH       # broker-assistant reads
-        value: /var/data/position_state.json
-      - key: POSITION_STATE_JSON       # signal engine writes (same file)
-        value: /var/data/position_state.json
+        value: /var/data/dry_run/confirmed_position.json
+      - key: POSITION_STATE_JSON       # signal engine writes (strategy only)
+        value: /var/data/dry_run/strategy_position.json
       - key: LOG_DIR
-        value: /var/data/logs
+        value: /var/data/dry_run/logs
       - key: LOG_BACKEND
         value: dual
+      - key: DRY_AUDIT_DSN
+        sync: false
       - key: RUNNER_STATE_PATH
-        value: /var/data/logs/runner_state.json
+        value: /var/data/dry_run/logs/runner_state.json
 
       # ---- Risk thresholds (mirror local defaults; override as needed) ----
       - key: ALLOWED_SYMBOLS
@@ -80,22 +81,10 @@ services:
         value: "0.01"
 
       # ---- Signal engine behavior ----
-      - key: DRY_RUN                   # signal engine: false = send Discord alerts
-        value: "false"
+      - key: DRY_RUN                   # signal engine: disable Discord delivery
+        value: "true"
 
       # ---- Secrets: set in the Render dashboard, NEVER commit these ----
-      - key: ROBINHOOD_ACCOUNT_NUMBER
-        sync: false
-      - key: ROBINHOOD_MCP_AUTHORIZATION
-        sync: false
-      - key: ROBINHOOD_MCP_URL
-        value: https://agent.robinhood.com/mcp/trading
-      - key: DISCORD_WEBHOOK_URL
-        sync: false
       # Read-only GitHub PAT so Render can clone private tqqq_sqqq_alerts (skip if that repo is public).
       - key: GITHUB_TOKEN
-        sync: false
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false

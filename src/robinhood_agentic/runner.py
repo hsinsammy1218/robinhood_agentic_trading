@@ -1,23 +1,14 @@
-"""Automated journal watcher and trade executor.
-
-Polls ``alerts_journal.csv`` for new actionable rows, runs risk checks and sizing, then either
-auto-submits (when ``AUTO_APPROVE=true``) or surfaces an approval block on stdout.
-
-Live auto-trading requires all of:
-
-- ``TRADING_ENV=live``
-- ``ENABLE_REAL_MCP=true`` and ``ENABLE_REAL_MCP_ORDERS=true``
-- ``AUTO_APPROVE=true``
-- ``ROBINHOOD_ACCOUNT_NUMBER`` set
-- ``ROBINHOOD_MCP_AUTHORIZATION`` (Bearer token for standalone runs outside Cursor)
-"""
+"""Dry-run journal watcher. Only mock orders can execute in this build."""
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import uuid
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -58,6 +49,8 @@ MAX_FLIP_BUY_ATTEMPTS = 20
 
 @dataclass
 class RunnerState:
+    pending_order: Optional[dict] = None
+    last_fill: Optional[dict] = None
     last_fingerprint: str = ""
     # Absolute count of journal rows successfully processed (append-only cursor).
     # Prefer this over fingerprint matching so duplicate fingerprints and failed
@@ -146,6 +139,8 @@ def load_runner_state(path: Path) -> RunnerState:
     data = json.loads(path.read_text(encoding="utf-8"))
     pending_row = data.get("pending_flip_row")
     return RunnerState(
+        pending_order=data.get("pending_order"),
+        last_fill=data.get("last_fill"),
         last_fingerprint=str(data.get("last_fingerprint") or ""),
         last_processed_count=int(data.get("last_processed_count") or 0),
         trades_opened_today=int(data.get("trades_opened_today") or 0),
@@ -161,25 +156,28 @@ def load_runner_state(path: Path) -> RunnerState:
 
 def save_runner_state(path: Path, state: RunnerState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "last_fingerprint": state.last_fingerprint,
-                "last_processed_count": state.last_processed_count,
-                "trades_opened_today": state.trades_opened_today,
-                "last_trade_date_et": state.last_trade_date_et,
-                "inflight_fingerprint": state.inflight_fingerprint,
-                "inflight_signal_id": state.inflight_signal_id,
-                "pending_flip_buy_symbol": state.pending_flip_buy_symbol,
-                "pending_flip_signal_id": state.pending_flip_signal_id,
-                "pending_flip_attempts": state.pending_flip_attempts,
-                "pending_flip_row": state.pending_flip_row,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    # A restart must see either the prior reservation or the entire new cursor.
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        json.dump(asdict(state), tmp, indent=2)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def paused(settings: Settings, state: RunnerState) -> bool:
+    if settings.runner_state_path.with_name("STOP").exists():
+        print("[runner] Emergency STOP active", file=sys.stderr)
+        return True
+    if state.pending_order is not None:
+        print("[runner] Unresolved order. Reconcile before resuming.", file=sys.stderr)
+        return True
+    return False
 
 
 def validate_runner_settings(settings: Settings) -> None:
@@ -300,17 +298,50 @@ class TradingSession:
         )
 
         if self.settings.auto_approve:
-            self.executor.submit_order(
+            if paused(self.settings, self.state):
+                return False
+            ref = str(uuid.uuid4())
+            self.state.pending_order = {
+                "ref_id": ref, "signal_id": signal_id, "symbol": symbol,
+                "side": side.value, "quantity": quantity, "state": "unknown",
+                "limit_price": str(limit_price),
+            }
+            save_runner_state(self.settings.runner_state_path, self.state)
+            order = self.executor.submit_order(
+                ref_id=ref,
                 draft=draft,
                 signal_id=signal_id,
                 validation_result=result,
             )
+            reported = order.raw.get("order", {}).get("cumulative_quantity")
+            self.state.pending_order.update(
+                order_id=order.order_id, state=order.state, cumulative_quantity=reported
+            )
+            if not (order.order_id and order.state.lower() == "filled"
+                    and order.symbol == symbol and order.side == side
+                    and order.quantity == quantity
+                    and (reported is None or Decimal(str(reported)) == quantity)):
+                save_runner_state(self.settings.runner_state_path, self.state)
+                print(f"[runner] Order {ref} requires reconciliation ({order.state})",
+                      file=sys.stderr)
+                return False
+            holdings = self.executor.broker.get_equity_positions(self.account_number)
+            before = sum(p.quantity for p in positions if p.symbol.upper() == symbol)
+            after = sum(p.quantity for p in holdings if p.symbol.upper() == symbol)
+            expected = before + (quantity if side == Side.BUY else -quantity)
+            if after != expected:
+                save_runner_state(self.settings.runner_state_path, self.state)
+                print("[runner] Fill conflicts with holdings. Reconcile before resuming.", file=sys.stderr)
+                return False
+            self.state.last_fill = dict(self.state.pending_order, confirmed_quantity=str(expected))
+            # Clear on disk only together with the cursor or the owed FLIP leg.
+            self.state.pending_order = None
             if is_new_entry:
                 self.state.trades_opened_today += 1
             print(f"[runner] Executed {side.value} {quantity} {symbol} @ ${limit_price}")
             return True
 
-        block = format_approval_block(draft)
+        block = format_approval_block(draft, preview=True)
         print(block)
         print("[runner] AUTO_APPROVE is false; order prepared but not submitted.", file=sys.stderr)
         return False
@@ -370,6 +401,8 @@ class AssistantRunner:
         row_index: Optional[int] = None,
     ) -> bool:
         now_utc = now_utc or datetime.now(timezone.utc)
+        if paused(self.settings, self.state):
+            return False
         fingerprint = alert_fingerprint(row)
         if row_index is not None:
             if row_index < self.state.last_processed_count:
@@ -403,13 +436,17 @@ class AssistantRunner:
             row,
             log_prepared=not is_retry,
         )
-        if handled:
+        # A preview never sends an order. Do not let unavailable quotes or a
+        # rejected preview indefinitely hide newer rows in the worker.
+        preview = not self.settings.auto_approve and self.settings.environment == "dry_run"
+        if handled or (preview and row_index is not None and self.state.pending_order is None):
             self.state.last_fingerprint = fingerprint
             if row_index is not None:
                 self.state.last_processed_count = row_index + 1
             self.state.inflight_fingerprint = ""
             self.state.inflight_signal_id = ""
             save_runner_state(self.settings.runner_state_path, self.state)
+            return True
         return handled
 
     def _dispatch_alert(
@@ -453,6 +490,8 @@ class AssistantRunner:
                 log_prepared=log_prepared,
             )
             if not sold:
+                if self.state.pending_order is not None:
+                    return False
                 # Sell may have completed on a prior poll while pending state was
                 # lost. If we are flat (not holding either leg), resume the owed buy
                 # instead of retrying a sell that would fail forever.
@@ -548,6 +587,8 @@ class AssistantRunner:
         ``MAX_FLIP_BUY_ATTEMPTS`` so a permanently-blocked buy cannot spin forever.
         """
 
+        if paused(self.settings, self.state):
+            return False
         buy_symbol = self.state.pending_flip_buy_symbol
         if not buy_symbol:
             return False
@@ -702,6 +743,8 @@ class AssistantRunner:
         now_utc = now_utc or datetime.now(timezone.utc)
         # Finish any FLIP whose sell executed but whose buy leg is still owed before
         # looking at new rows, so a rotation always completes both legs.
+        if paused(self.settings, self.state):
+            return False
         resumed = self.resume_pending_flip(now_utc=now_utc)
         if self.state.pending_flip_buy_symbol:
             # Do not process newer journal rows until the owed buy completes or is
@@ -737,6 +780,7 @@ class AssistantRunner:
             try:
                 self.run_once()
             except Exception as exc:  # noqa: BLE001
+                self.state = load_runner_state(self.settings.runner_state_path)
                 self.logger.log_error({"source": "runner"}, exc)
                 print(f"[runner] Error: {exc}", file=sys.stderr)
             time.sleep(self.settings.poll_interval_seconds)
@@ -790,6 +834,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     settings = load_settings()
+    if settings.environment != "dry_run" or settings.enable_real_mcp or settings.enable_real_mcp_orders:
+        print("Dry-run only. Disable real MCP and live settings.", file=sys.stderr)
+        return 2
     if not Path(settings.alerts_journal_path).exists():
         print(explain_missing_journal(settings), file=sys.stderr)
         return 2

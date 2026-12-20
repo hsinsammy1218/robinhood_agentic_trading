@@ -7,18 +7,26 @@
 #      shared alerts_journal.csv. It self-skips on weekends / outside the US
 #      equity session because of --market-hours-only.
 #   2. The broker-assistant processes the latest journal row once: risk checks,
-#      sizing, and (when AUTO_APPROVE=true + live latches) order submission.
+#      sizing, and dry-run preview.
 #
 # All durable state (journal, position_state, audit logs, runner_state) lives on
 # the mounted persistent disk at $DATA_DIR so it survives deploys/restarts.
-set -uo pipefail
+set -euo pipefail
+export TRADING_ENV=dry_run DRY_RUN=true AUTO_APPROVE=false
+export ENABLE_REAL_MCP=false ENABLE_REAL_MCP_ORDERS=false
+export POSITION_STATE_BACKEND=file LOG_BACKEND=jsonl
+unset ROBINHOOD_MCP_AUTHORIZATION ROBINHOOD_ACCOUNT_NUMBER DISCORD_WEBHOOK_URL
 
 DATA_DIR="${DATA_DIR:-/var/data}"
 POLL="${POLL_INTERVAL_SECONDS:-60}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_DIR="$REPO_ROOT/vendor/tqqq-sqqq-alerts"
 
-mkdir -p "$DATA_DIR/logs"
+ROOT="$DATA_DIR/dry_run"
+export LOG_DIR="$ROOT/logs" RUNNER_STATE_PATH="$ROOT/logs/runner_state.json"
+export JOURNAL_CSV="$ROOT/alerts_journal.csv" ALERTS_JOURNAL_PATH="$ROOT/alerts_journal.csv"
+export POSITION_STATE_JSON="$ROOT/strategy_position.json" POSITION_STATE_PATH="$ROOT/confirmed_position.json"
+mkdir -p "$LOG_DIR"
 
 echo "[render_start] data_dir=$DATA_DIR poll=${POLL}s trading_env=${TRADING_ENV:-dry_run} auto_approve=${AUTO_APPROVE:-false}"
 
@@ -27,18 +35,39 @@ if [ ! -f "$ENGINE_DIR/main.py" ]; then
   exit 1
 fi
 
+if [[ -n "${DRY_AUDIT_DSN:-}" ]]; then
+  export LOG_BACKEND=dual
+  python -m robinhood_agentic.worker_health
+elif [[ "${RENDER:-}" == true ]]; then
+  echo "[worker] DRY_AUDIT_DSN missing" >&2
+  exit 1
+fi
+
 while true; do
+  if [[ -e "$LOG_DIR/STOP" ]]; then
+    echo "[render_start] paused by STOP" >&2
+    sleep "$POLL"
+    continue
+  fi
   # 1) Produce/refresh signals. --market-hours-only makes this a no-op when the
   #    market is closed, so the loop can poll frequently without wasting API quota.
   (
-    cd "$ENGINE_DIR" && python "$REPO_ROOT/signal_engine/main.py" --no-technical --market-hours-only
+    unset DRY_AUDIT_DSN
+    cd "$ENGINE_DIR" && python "$REPO_ROOT/signal_engine/main.py" --dry-run --no-technical --market-hours-only
   ) || {
     echo "[render_start] signal engine failed, skipping broker cycle" >&2
     sleep "$POLL"
     continue
   }
 
-  # 2) Validate + size + (auto)execute the latest journal row. Deduped via
+  # A closed session can exit successfully before the first journal exists.
+  if [[ ! -e "$ALERTS_JOURNAL_PATH" && ! -e "$RUNNER_STATE_PATH" ]]; then
+    echo "[render_start] Waiting for first dry-run signal"
+    sleep "$POLL"
+    continue
+  fi
+
+  # 2) Preview the latest journal row. Deduped via
   #    runner_state.json, so re-runs on an unchanged journal are safe no-ops.
   python -m robinhood_agentic --once \
     || echo "[render_start] broker-assistant run failed (continuing)" >&2

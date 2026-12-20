@@ -67,6 +67,8 @@ class HttpMcpTransport:
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         import asyncio
 
+        if name == "place_equity_order":
+            raise McpTransportError("Real order transport disabled in dry-run build")
         return asyncio.run(self._call_tool_async(name, arguments))
 
     async def _call_tool_async(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:

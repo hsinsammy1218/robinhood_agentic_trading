@@ -129,6 +129,37 @@ class SupabaseLogBackend:
             raise LogBackendError("Supabase insert returned no rows")
 
 
+class DryAuditWriter:
+    """Write a redacted row without requiring SELECT or a service key."""
+
+    def __init__(self, dsn: str):
+        self._dsn = dsn
+
+    def append(self, category: str, envelope: dict[str, Any]) -> None:
+        import psycopg
+        from psycopg.types.json import Jsonb
+
+        if envelope.get("environment") != "dry_run":
+            raise LogBackendError("Only dry-run events are permitted")
+        row = SupabaseLogBackend._row(category, envelope)
+        row["envelope"] = Jsonb(row["envelope"])
+        try:
+            with psycopg.connect(self._dsn, connect_timeout=8, sslmode="verify-full",
+                                 sslrootcert="system", prepare_threshold=None) as db:
+                db.execute("SET LOCAL statement_timeout = '8s'")
+                db.execute("""
+                    INSERT INTO public.audit_events
+                    (category, timestamp_utc, run_id, environment, source, event_type,
+                     signal_id, ticker, action, order_id, rejection_reason, approval_status, envelope)
+                    VALUES (%(category)s, %(timestamp_utc)s, %(run_id)s, %(environment)s,
+                     %(source)s, %(event_type)s, %(signal_id)s, %(ticker)s, %(action)s,
+                     %(order_id)s, %(rejection_reason)s, %(approval_status)s, %(envelope)s)
+                """, row)
+        except Exception as exc:
+            # Never include connection details in worker logs.
+            raise LogBackendError(f"Audit insert failed ({type(exc).__name__})") from None
+
+
 class DualLogBackend:
     """Write to JSONL and Supabase; fails if either backend fails.
 
@@ -163,6 +194,10 @@ def validate_log_backend_settings(settings: Settings) -> None:
             f"Unknown LOG_BACKEND={settings.log_backend!r}; expected jsonl, supabase, or dual."
         )
     if mode in {"supabase", "dual"}:
+        if settings.dry_audit_dsn:
+            if settings.environment != "dry_run":
+                raise LogBackendError("Dry-run audit writer requires dry_run")
+            return
         if not settings.supabase_url or not settings.supabase_service_role_key:
             raise LogBackendError(
                 f"LOG_BACKEND={mode!r} requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY."
@@ -176,6 +211,10 @@ def create_log_backend(settings: Settings) -> LogBackend:
 
     if mode == "jsonl":
         return jsonl
+
+    if settings.dry_audit_dsn:
+        writer = DryAuditWriter(settings.dry_audit_dsn)
+        return DualLogBackend(jsonl, writer) if mode == "dual" else writer
 
     supabase = SupabaseLogBackend(
         settings.supabase_url,

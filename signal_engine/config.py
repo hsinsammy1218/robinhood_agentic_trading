@@ -99,8 +99,11 @@ def load_settings() -> Settings:
 
     qqq_ticker = os.getenv("QQQ_TICKER", "QQQ").strip().upper()
     webhook = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
-    dry_run = _to_bool(os.getenv("DRY_RUN", "true"), default=True)
-
+    dry_run = True
+    strategy_path = Path(os.getenv("POSITION_STATE_JSON", "strategy_position.json"))
+    confirmed_path = Path(os.getenv("POSITION_STATE_PATH", "confirmed_position.json"))
+    if strategy_path.resolve() == confirmed_path.resolve():
+        raise ConfigError("Strategy and confirmed position paths must be separate.")
 
     position_state_backend = os.getenv("POSITION_STATE_BACKEND", "file").strip().lower() or "file"
     if position_state_backend not in {"file", "supabase"}:
@@ -128,7 +131,7 @@ def load_settings() -> Settings:
         max_hold_trading_days=int(os.getenv("MAX_HOLD_TRADING_DAYS", "10")),
         entry_atr_multiplier=float(os.getenv("ENTRY_ATR_MULTIPLIER", "0.5")),
         journal_csv=Path(os.getenv("JOURNAL_CSV", "alerts_journal.csv")),
-        position_state_json=Path(os.getenv("POSITION_STATE_JSON", "position_state.json")),
+        position_state_json=strategy_path,
         position_state_backend=position_state_backend,
         position_state_bot_id=position_state_bot_id,
         events_json=Path(os.getenv("EVENTS_JSON", "events.json")),

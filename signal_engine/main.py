@@ -17,6 +17,7 @@ from event_calendar import load_merged_blackout_dates
 from data import DataError, load_candles
 from indicators import build_snapshot
 from journal import append_journal
+from persistence import persist_signal
 from market_hours import market_closed_reason
 from runtime_logging import format_utc_z, log_event, setup_logger
 from walk_forward import (
@@ -64,6 +65,10 @@ def _missing_live_webhook_message(settings: Settings) -> str | None:
 
 def run() -> int:
     parser = build_parser()
+    # The pinned parser has a literal percent sign in this argparse help text.
+    for action in parser._actions:
+        if action.dest == "high_confidence_only":
+            action.help = "Require at least 75 percent normalized confidence for a flat BUY."
     args = parser.parse_args()
     if args.walk_forward and (args.backtest or args.backtest_sweep):
         print("Config error: --walk-forward cannot be combined with --backtest or --backtest-sweep.")
@@ -509,31 +514,19 @@ def run() -> int:
         log_event(logger, logging.ERROR, "Discord send failed", error=str(exc))
         return 1
     try:
-        position_store.save(new_position)
-        log_event(
-            logger,
-            logging.INFO,
-            "Position state saved",
-            position_state_path=position_state_label,
-            position_after=_position_to_dict(new_position),
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"Position store error (Discord already sent): {exc}")
-        log_event(logger, logging.ERROR, "Position state save failed after Discord", error=str(exc))
+        persist_signal(settings.journal_csv, append_journal, alert, position_store, new_position)
+    except Exception as exc:  # Journal or projection failure must skip the broker cycle.
+        print(f"Signal persistence failed: {exc}")
+        log_event(logger, logging.ERROR, "Signal persistence failed", error=str(exc))
         return 1
-    try:
-        append_journal(settings.journal_csv, alert)
-        log_event(
-            logger,
-            logging.INFO,
-            "Journal append succeeded",
-            journal_path=str(settings.journal_csv),
-            alert_type=alert.alert_type,
-            symbol=alert.symbol,
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"Journal warning (alert already sent): {exc}")
-        log_event(logger, logging.WARNING, "Journal append failed after alert", error=str(exc))
+    log_event(
+        logger, logging.INFO, "Journal and strategy position saved",
+        journal_path=str(settings.journal_csv),
+        position_state_path=position_state_label,
+        position_after=_position_to_dict(new_position),
+        alert_type=alert.alert_type,
+        symbol=alert.symbol,
+    )
     log_event(logger, logging.INFO, "Run completed", exit_code=0)
     return 0
 

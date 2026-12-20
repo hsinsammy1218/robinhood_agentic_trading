@@ -26,3 +26,7 @@ Thumbs.db
 logs/*.log*
 /alerts_journal.csv
 /position_state.json
+/strategy_position.json
+/confirmed_position.json
+/logs/runner_state.json
+/logs/STOP

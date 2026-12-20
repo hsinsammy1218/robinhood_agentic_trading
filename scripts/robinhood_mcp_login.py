@@ -429,6 +429,33 @@ def _print_failure(exc: BaseException) -> None:
     )
 
 
+async def refresh_cached_login(path: Path) -> bool:
+    """Renew an existing public client grant without browser or order access."""
+    storage = FileTokenStorage(path)
+    old = await storage.get_tokens()
+    client = await storage.get_client_info()
+    if not old or not old.refresh_token or not client or not client.client_id:
+        return False
+    if client.client_secret or client.token_endpoint_auth_method != "none":
+        return False
+    async with httpx.AsyncClient(follow_redirects=False, timeout=20) as session:
+        response = await session.post(
+            "https://api.robinhood.com/oauth2/token/",
+            data={"grant_type": "refresh_token", "refresh_token": old.refresh_token,
+                  "client_id": client.client_id, "resource": MCP_URL},
+        )
+    if response.status_code != 200:
+        print(f"[login] Refresh failed (HTTP {response.status_code}).", file=sys.stderr)
+        return False
+    token = OAuthToken.model_validate(response.json())
+    if not token.access_token.strip():
+        return False
+    token.refresh_token = token.refresh_token or old.refresh_token
+    token.scope = token.scope or old.scope
+    await storage.set_tokens(token)
+    return True
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -457,12 +484,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=argparse.SUPPRESS,
     )
+    parser.add_argument("--refresh", action="store_true", help="Renew local cached login only.")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cache_path = args.cache_path or CACHE_PATH
+
+    if args.refresh:
+        try:
+            if asyncio.run(refresh_cached_login(cache_path)):
+                print("[login] Local OAuth cache renewed.")
+                return 0
+        except Exception as exc:
+            _print_failure(exc)
+            return 1
+        print("[login] Local login could not be renewed. Sign in again.", file=sys.stderr)
+        return 1
 
     if args.check_ready:
         status = local_connection_ready(cache_path)

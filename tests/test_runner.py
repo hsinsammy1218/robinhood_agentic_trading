@@ -483,12 +483,12 @@ def test_retry_does_not_duplicate_order_prepared(tmp_path, journal_rows):
     assert len(prepared) == 1
     assert runner.state.inflight_fingerprint == alert_fingerprint(row)
 
-    assert runner.process_row(row, now_utc=now)
-    prepared = [
-        e for e in read_jsonl(orders_path) if e["event_type"] == "order_prepared"
-    ]
-    assert len(prepared) == 1
-    assert broker.call_count("place_equity_order") == 2
+    ref = runner.state.pending_order["ref_id"]
+    assert not runner.process_row(row, now_utc=now)
+    restarted = _runner_with_broker(tmp_path, journal, broker)
+    assert restarted.state.pending_order["ref_id"] == ref
+    assert not restarted.run_once(now_utc=now)
+    assert broker.call_count("place_equity_order") == 1
 
 
 def test_missing_journal_is_noop(tmp_path):
@@ -518,3 +518,88 @@ def test_validate_runner_settings_requires_mcp_auth():
     )
     with pytest.raises(RuntimeError, match="ROBINHOOD_MCP_AUTHORIZATION"):
         validate_runner_settings(settings)
+
+
+@pytest.fixture
+def order_case(tmp_path, journal_rows):
+    journal = tmp_path / "alerts_journal.csv"
+    _write_journal(journal, journal_rows["buy_tqqq"])
+    broker = MockRobinhoodClient(quotes={
+        "TQQQ": Quote("TQQQ", Decimal("71.95"), Decimal("72.05"), Decimal("72"))
+    })
+    now = datetime(2026, 6, 30, 20, tzinfo=timezone.utc)
+    return _runner_with_broker(tmp_path, journal, broker), broker, journal, now
+
+
+@pytest.mark.parametrize("status", [
+    "queued", "partially_filled", "rejected", "cancelled", "unknown", "short_fill", "inconsistent_holdings",
+])
+def test_unconfirmed_order_pauses_across_restart(order_case, tmp_path, monkeypatch, status):
+    from robinhood_agentic.models import OrderResult
+
+    runner, broker, journal, now = order_case
+    calls = []
+
+    def place(**kwargs):
+        calls.append(kwargs["ref_id"])
+        saved = json.loads(runner.settings.runner_state_path.read_text())
+        assert saved["pending_order"]["ref_id"] == calls[0]
+        return OrderResult("id", "TQQQ", kwargs["side"],
+                           kwargs["quantity"] - int(status == "short_fill"),
+                           kwargs["limit_price"], "filled" if status in {"short_fill", "inconsistent_holdings"} else status)
+
+    monkeypatch.setattr(broker, "place_equity_order", place)
+    assert not runner.run_once(now_utc=now)
+    restarted = _runner_with_broker(tmp_path, journal, broker)
+    assert not restarted.run_once(now_utc=now)
+    assert calls == [restarted.state.pending_order["ref_id"]]
+    assert restarted.state.trades_opened_today == restarted.state.last_processed_count == 0
+
+
+def test_stop_before_poll(order_case, tmp_path):
+    runner, broker, journal, now = order_case
+    (tmp_path / "STOP").touch()
+    assert not runner.run_once(now_utc=now)
+    assert not broker.call_count("place_equity_order")
+    assert not runner.settings.runner_state_path.exists()
+
+
+def test_crash_before_submit(order_case, tmp_path, monkeypatch):
+    runner, broker, journal, now = order_case
+
+    def crash(**kwargs):
+        raise SystemExit()
+
+    monkeypatch.setattr(runner.executor, "submit_order", crash)
+    with pytest.raises(SystemExit):
+        runner.run_once(now_utc=now)
+    restarted = _runner_with_broker(tmp_path, journal, broker)
+    assert restarted.state.pending_order["ref_id"]
+    assert not restarted.run_once(now_utc=now)
+    assert not broker.call_count("place_equity_order")
+
+
+def test_cursor_write_failure_after_fill(order_case, tmp_path, monkeypatch):
+    import robinhood_agentic.runner as module
+
+    runner, broker, journal, now = order_case
+    save = module.save_runner_state
+
+    def fail_commit(path, state):
+        if state.last_processed_count:
+            raise OSError("disk full")
+        save(path, state)
+
+    monkeypatch.setattr(module, "save_runner_state", fail_commit)
+    with pytest.raises(OSError, match="disk full"):
+        runner.run_once(now_utc=now)
+    restarted = _runner_with_broker(tmp_path, journal, broker)
+    assert not restarted.run_once(now_utc=now)
+    assert restarted.state.last_processed_count == 0
+    assert broker.call_count("place_equity_order") == 1
+
+
+def test_network_submission_disabled():
+    from robinhood_agentic.broker.mcp_transport import HttpMcpTransport, McpTransportError
+    with pytest.raises(McpTransportError, match="disabled"):
+        HttpMcpTransport("https://example.invalid").call_tool("place_equity_order", {})

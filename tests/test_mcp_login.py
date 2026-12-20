@@ -271,3 +271,40 @@ def test_failure_hides_sdk_details(login_mod, capsys):
     result = capsys.readouterr()
     assert "RuntimeError" in result.err
     assert "FAKE_SECRET" not in result.out + result.err
+
+
+@pytest.mark.parametrize("status", [200, 401, 307])
+def test_local_refresh_only(login_mod, tmp_path, monkeypatch, capsys, status):
+    cache = tmp_path / "oauth.json"
+    storage = login_mod.FileTokenStorage(cache)
+    info = _fake_client_info(login_mod).model_copy(update={
+        "client_secret": None, "token_endpoint_auth_method": "none",
+    })
+    old = _fake_tokens(login_mod)
+    asyncio.run(storage.set_client_info(info))
+    asyncio.run(storage.set_tokens(old))
+    previous = cache.read_bytes()
+
+    async def post(self, url, *, data):
+        assert not self.follow_redirects
+        assert url == "https://api.robinhood.com/oauth2/token/"
+        assert data["refresh_token"] == old.refresh_token
+        assert data["grant_type"] == "refresh_token"
+        return login_mod.httpx.Response(status, json={
+            "access_token": "renewed-test-token", "token_type": "Bearer",
+            "expires_in": 3600,
+        })
+
+    monkeypatch.setattr(login_mod.httpx.AsyncClient, "post", post)
+    result = login_mod.main(["--cache-path", str(cache), "--refresh"])
+    output = str(capsys.readouterr())
+    assert old.refresh_token not in output and "renewed-test-token" not in output
+    if status == 200:
+        assert result == 0
+        renewed = asyncio.run(login_mod.FileTokenStorage(cache).get_tokens())
+        assert renewed.access_token == "renewed-test-token"
+        assert renewed.refresh_token == old.refresh_token
+        assert stat.S_IMODE(cache.stat().st_mode) == 0o600
+    else:
+        assert result == 1
+        assert cache.read_bytes() == previous

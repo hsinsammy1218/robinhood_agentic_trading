@@ -177,6 +177,7 @@ class Executor:
         draft: OrderDraft,
         signal_id: str,
         validation_result: ValidationResult,
+        ref_id: str | None = None,
     ) -> OrderResult:
         if not validation_result.ok:
             raise OrderRejectedError(
@@ -224,7 +225,10 @@ class Executor:
             }
             self.logger.log_order_submitted(submit_event)
 
+            if self.settings.runner_state_path.with_name("STOP").exists():
+                raise OrderRejectedError("Emergency STOP active")
             result = self.broker.place_equity_order(
+                ref_id=ref_id,
                 account_number=self.account_number,
                 symbol=draft.symbol,
                 side=draft.side,

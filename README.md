@@ -27,20 +27,19 @@ The worker skips broker processing on signal errors.
 
 ## Render configuration
 
-The blueprint below enables live orders and automatic approval. Verify deployment
-status separately. Local demo mode ignores these settings.
+The worker forces dry-run settings even when inherited environment variables
+enable live trading. Existing deployments require a separate rollout.
 
 | Piece | Where |
 |-------|--------|
 | Runtime | Render worker `tqqq-agentic-trader` (`render.yaml`) — signal engine + broker-assistant in one loop |
 | Durable state | Render disk `/var/data` — journal, position state, JSONL logs, `runner_state.json` |
-| Audit trail | `LOG_BACKEND=dual` — local JSONL on disk **and** Supabase `audit_events` |
-| Trading mode | Live latches set in `render.yaml` (`TRADING_ENV=live`, MCP orders enabled, `AUTO_APPROVE=true`) |
+| Audit trail | JSONL under `/var/data/dry_run/logs` plus Supabase via an insert-only database login |
+| Trading mode | Mock broker, automatic approval off, Discord delivery off |
 
 The CLI reads exported environment variables. It does not load .env automatically.
 The login cache is local, unencrypted, and owner-only. Never share it. The read-only
-check can use that cache. The trading runner still requires explicit environment
-authorization for real MCP access.
+check can use that cache. The trading CLI refuses real MCP settings.
 
 ## Allowed instruments
 
@@ -49,14 +48,13 @@ TQQQ, SQQQ, and cash only. No margin, options, crypto, futures, market orders, o
 ## Architecture
 
 ```
-tqqq-sqqq-alerts (signals)  ->  robinhood_agentic (validate + size + approve + log)  ->  Robinhood MCP
-        |                                   |                                              |
-  alerts_journal.csv                  audit_logger.py  ->  /var/data/logs/*.jsonl     (live on Render)
-  position_state.json                                      + Supabase audit_events
+strategy -> alerts_journal.csv -> risk checks and sizing -> mock broker
+    |                                  |
+strategy_position.json             JSONL audit and runner_state.json
 ```
 
-Locally, the default broker is `MockRobinhoodClient` (in-memory, no network). On Render, live
-latches enable `McpBrokerClient`.
+Both local and hosted previews use the in-memory mock broker. It starts without
+quotes or holdings. A preview may skip a signal if it has no mock quote.
 
 ## Package layout
 
@@ -77,9 +75,9 @@ latches enable `McpBrokerClient`.
 
 ## Audit logs
 
-**Production (`LOG_BACKEND=dual` on Render):** each event is written to JSONL on the Render disk
+**Optional dual logging (disabled on the dry-run worker)** each event is written to JSONL on the Render disk
 and inserted into Supabase `public.audit_events` (schema in `supabase/audit_events.sql`). RLS is
-enabled with no public policies; the Render worker inserts with the **service role key**.
+enabled with no public policies; the optional backend inserts with the **service role key**.
 
 **Local default (`LOG_BACKEND=jsonl`):** append-only JSONL under `LOG_DIR` (default `./logs`):
 
@@ -133,6 +131,9 @@ fixture sample that does not need the sibling journal.
 # Offline mock sample (temp state, fixture row, no orders — even if .env has live flags)
 python -m robinhood_agentic --demo
 
+# Renew an existing local grant without printing credentials
+python scripts/robinhood_mcp_login.py --refresh
+
 # Optional: obtain / cache MCP auth locally (does not print tokens by default)
 python scripts/robinhood_mcp_login.py
 python scripts/robinhood_mcp_login.py --check-ready
@@ -150,77 +151,37 @@ python -m robinhood_agentic --check-mcp
 
 Tests are offline (fixtures / mocks only). They do not start OAuth or contact Robinhood.
 
-## Full automation
+## Hosted audit setup
 
-The runner watches ``alerts_journal.csv`` and auto-executes when risk checks pass.
+Apply `supabase/audit_events.sql` and the project-specific policy migration
+`supabase/phase2.sql` once. Provision the writer password separately. Store
+the transaction pooler URI only in the primary worker secret `DRY_AUDIT_DSN`.
+The startup check records a dry-run event in both sinks before polling.
+Never provision a broker token or Supabase service key for this worker.
+Keep the duplicate worker suspended. Update the existing service on release.
 
-```bash
-# 1. Copy and edit environment
-cp .env.example .env
+## Dry-run worker and recovery
 
-# 2. Install (includes MCP HTTP client)
-pip install -r requirements.txt
-pip install -e .
+The worker starts one signal process and then one broker preview per cycle.
+Run only one worker per state directory. The worker uses the pinned strategy
+submodule. Its build fails if the pinned revision cannot be checked out.
+The worker keeps all dry-run files under `/var/data/dry_run`.
 
-# 3. Verify tests
-.venv/bin/python -m pytest tests/ -v
-
-# 4. Offline demo (no journal required; never places orders)
-python -m robinhood_agentic --demo
-
-# 5. Dry-run automation against the mock broker (needs a real journal path)
-AUTO_APPROVE=true TRADING_ENV=dry_run python -m robinhood_agentic --once
-
-# 6. Live automation (real money — triple latch)
-#    Set in .env:
-#      TRADING_ENV=live
-#      ENABLE_REAL_MCP=true
-#      ENABLE_REAL_MCP_ORDERS=true
-#      AUTO_APPROVE=true
-#      ROBINHOOD_ACCOUNT_NUMBER=<your agentic account>
-#      ROBINHOOD_MCP_AUTHORIZATION=Bearer <token>   # required outside Cursor
-python -m robinhood_agentic
-```
-
-Poll interval defaults to 30 seconds (`POLL_INTERVAL_SECONDS`). State is tracked in
-``logs/runner_state.json`` so each journal row is processed once.
-
-**Important:** ``AUTO_APPROVE=true`` skips the manual ``APPROVE`` chat step. Risk rules still
-apply, but there is no human confirmation per order. Only enable this when you accept fully
-automated execution.
-
-## Deployed infrastructure (Render + Supabase)
-
-Production runs as a **single Render Background Worker** that hosts *both* bots. Cron jobs are
-not usable here: they cannot attach a persistent disk, and disks cannot be shared between
-services — so the audit log and `runner_state` dedup fingerprint would be lost every run.
-
-**Layout**
-
-- Signal engine (`tqqq-sqqq-alerts`) is vendored under `vendor/tqqq-sqqq-alerts`.
-- `render_start.sh` loops: run the signal engine once (`--market-hours-only`), then
-  `python -m robinhood_agentic --once`.
-- `render.yaml` — worker, 1 GB disk at `/var/data`, live trading env, `LOG_BACKEND=dual`.
-- Supabase — `audit_events` table (see `supabase/audit_events.sql`); `SUPABASE_URL` and
-  `SUPABASE_SERVICE_ROLE_KEY` set as Render secrets.
-
-**Dashboard secrets** (do not commit): `ROBINHOOD_ACCOUNT_NUMBER`,
-`ROBINHOOD_MCP_AUTHORIZATION`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
-optional `DISCORD_WEBHOOK_URL` / `GITHUB_TOKEN`.
-
-**Ops notes**
-
-- Paid Render tier (worker + disk). `autoDeploy` is off so pushes do not redeploy live infra.
-- Live + `AUTO_APPROVE=true` means fully automated real orders when risk checks pass.
-- Refresh MCP auth with `scripts/robinhood_mcp_login.py` and update the Render secret when the
-  Bearer token expires.
-- Signal-engine updates: `git submodule update --remote vendor/tqqq-sqqq-alerts`.
-
-## Local checklist before testing live paths
-
-1. All test modules pass: `.venv/bin/python -m pytest tests/ -v`.
-2. Confirm the alerts journal exists (or use `--demo` only).
-3. Audit logger is healthy (`LOG_DIR` writable; Supabase env set if using `dual` / `supabase`).
-4. Optional read-only MCP check: `python -m robinhood_agentic --check-mcp` (user-initiated; not for CI).
-5. Live latches: `TRADING_ENV=live`, `ENABLE_REAL_MCP=true`, `ENABLE_REAL_MCP_ORDERS=true`.
-6. With `AUTO_APPROVE=false`, every order still needs an explicit `APPROVE` reply in chat.
+- Create `/var/data/dry_run/logs/STOP` to pause the worker. Locally, put
+  `STOP` beside `RUNNER_STATE_PATH`. The runner checks again before placement.
+  This does not cancel any already submitted orders.
+- Signal generation writes the journal before updating `strategy_position.json`.
+  A write failure stops that cycle. Inspect the journal and strategy state
+  together before restarting after a disk failure.
+- The optional `confirmed_position.json` is an independent reconciliation input.
+  A confirmed mock fill records the resulting quantity in `runner_state.json`
+  under `last_fill`. Mock cash and holdings are process-local.
+- Mock automation reserves a reference before submission. Only a matching
+  full fill and consistent holdings count as execution. Any other result,
+  including a timeout, cancellation or rejection, pauses further submissions.
+  Inspect `pending_order`, the order audit and simulated holdings together.
+  Keep the state file intact until reconciled. There is no automatic resubmission
+  or live status polling. For a fresh simulation use a separate state directory
+  and journal. Remove STOP only when ready to resume the preview.
+- The CLI rejects real broker settings and the HTTP transport blocks order
+  placement. The explicit read-only connectivity check remains separate.
