@@ -138,6 +138,9 @@ def test_hosted_startup_records_both_sinks(tmp_path, monkeypatch):
     main()
     assert "worker_started" in (tmp_path / "health.jsonl").read_text()
     assert connect.call_args.kwargs["sslmode"] == "verify-full"
+    import ssl
+    ca = ssl.create_default_context(cafile=connect.call_args.kwargs["sslrootcert"])
+    assert ca.cert_store_stats()["x509_ca"] == 1
     sql, row = connect.return_value.__enter__.return_value.execute.call_args.args
     assert "INSERT INTO public.audit_events" in sql and "RETURNING" not in sql
     assert row["environment"] == "dry_run"

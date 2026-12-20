@@ -185,3 +185,7 @@ The worker keeps all dry-run files under `/var/data/dry_run`.
   and journal. Remove STOP only when ready to resume the preview.
 - The CLI rejects real broker settings and the HTTP transport blocks order
   placement. The explicit read-only connectivity check remains separate.
+
+The dry-run writer uses full TLS hostname verification with the
+[Supabase production CA](https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt)
+bundled in the Python package. Review the CA before its April 2031 expiry.

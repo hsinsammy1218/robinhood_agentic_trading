@@ -145,7 +145,8 @@ class DryAuditWriter:
         row["envelope"] = Jsonb(row["envelope"])
         try:
             with psycopg.connect(self._dsn, connect_timeout=8, sslmode="verify-full",
-                                 sslrootcert="system", prepare_threshold=None) as db:
+                                 sslrootcert=str(Path(__file__).with_name("supabase-ca.crt")),
+                                 prepare_threshold=None) as db:
                 db.execute("SET LOCAL statement_timeout = '8s'")
                 db.execute("""
                     INSERT INTO public.audit_events
@@ -157,7 +158,13 @@ class DryAuditWriter:
                 """, row)
         except Exception as exc:
             # Never include connection details in worker logs.
-            raise LogBackendError(f"Audit insert failed ({type(exc).__name__})") from None
+            reason = type(exc).__name__
+            for hint in ("certificate verify failed", "password authentication failed",
+                         "Tenant or user not found", "timeout expired", "permission denied"):
+                if hint in str(exc):
+                    reason = hint
+                    break
+            raise LogBackendError(f"Audit insert failed ({reason})") from None
 
 
 class DualLogBackend:
