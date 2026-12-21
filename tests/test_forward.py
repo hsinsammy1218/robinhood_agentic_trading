@@ -91,7 +91,20 @@ def test_calendar(now, expected):
     assert p.session_due(pd.Timestamp(now, tz="UTC"))[1] == pd.Timestamp(expected)
 
 
-def test_commit_then_lost_ack_and_catchup(tmp_path):
+def test_late_launch_skips_elapsed_open(tmp_path, monkeypatch):
+    path = tmp_path / "late.sqlite3"
+    writer = Mock()
+    monkeypatch.setattr(p, "utc_now_iso", lambda: "2026-12-21T16:00:00Z")
+    p.poll(path, writer, pd.Timestamp("2026-12-21T16:00:00Z"), history)
+    p.poll(path, writer, pd.Timestamp("2026-12-23T00:00:00Z"), history)
+    _, monday, tuesday = [call.args[1] for call in writer.append.call_args_list]
+    assert monday["skipped_late_start"]
+    assert all(not b["fills"] and b["cash"] == p.INITIAL for b in monday["portfolios"].values())
+    assert len(tuesday["portfolios"]["C"]["fills"]) == 1
+
+
+def test_commit_then_lost_ack_and_catchup(tmp_path, monkeypatch):
+    monkeypatch.setattr(p, "utc_now_iso", lambda: "2026-12-20T00:00:00Z")
     path = tmp_path / "paper.sqlite3"
     saved = {}
     writer = Mock()

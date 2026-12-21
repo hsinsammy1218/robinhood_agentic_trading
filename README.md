@@ -192,6 +192,10 @@ bundled in the Python package. Review the CA before its April 2031 expiry.
 
 ## Phase 4 forward paper trading
 
+If the initial snapshot was recorded at or after the next opening bell, all three
+books stay in cash through that session. Its close generates the first eligible
+instructions. The daily event records `skipped_late_start` for that session.
+
 The primary Render worker runs an isolated daily simulator alongside the legacy preview loop. No broker transport is used. The launch snapshot is the most recent completed US session and contains no fills. Each portfolio begins with $100,000 simulated cash. The books use adjusted fractional units, 5 bp per side and no interest on idle cash.
 
 - A uses the frozen Phase 3B daily strategy with TQQQ and SQQQ.

@@ -284,7 +284,13 @@ def poll(path, writer, now, fetch=prices):
                 )
                 for s, d in data.items()
             }
-            if prior:
+            # A first launch after the bell cannot fill at an earlier open.
+            late_start = bool(
+                prior
+                and prior["event_type"] == "paper_start"
+                and pd.Timestamp(prior["timestamp_utc"]) >= cal.session_open(day)
+            )
+            if prior and not late_start:
                 books = {
                     k: advance(k, prior["portfolios"][k], bars, sig, date)
                     for k in BOOKS
@@ -304,6 +310,7 @@ def poll(path, writer, now, fetch=prices):
                 "revision": os.getenv("RENDER_GIT_COMMIT"),
                 "next_session": str(cal.next_session(day).date()),
                 "catch_up": day < end,
+                "skipped_late_start": late_start,
             }
             with db:
                 db.execute(
