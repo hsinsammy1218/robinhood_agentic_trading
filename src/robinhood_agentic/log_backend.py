@@ -155,7 +155,7 @@ class DryAuditWriter:
                     VALUES (%(category)s, %(timestamp_utc)s, %(run_id)s, %(environment)s,
                      %(source)s, %(event_type)s, %(signal_id)s, %(ticker)s, %(action)s,
                      %(order_id)s, %(rejection_reason)s, %(approval_status)s, %(envelope)s)
-                """, row)
+                """ + (" ON CONFLICT DO NOTHING" if row["source"] == "phase4" else ""), row)
         except Exception as exc:
             # Never include connection details in worker logs.
             reason = type(exc).__name__

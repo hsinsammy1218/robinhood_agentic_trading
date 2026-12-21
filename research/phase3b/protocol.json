@@ -1,0 +1,15 @@
+{
+  "train": ["2011-01-01","2015-12-31"],
+  "validation": ["2016-01-01","2018-12-31"],
+  "holdout": ["2019-01-01","2023-12-31"],
+  "prior_training": ["2024-04-01","2025-12-31"],
+  "prior_holdout": ["2026-01-01","2026-12-18"],
+  "trend_days": [100,200],
+  "efficiency": [0.15,0.25],
+  "trail_multiplier": [1,1.5],
+  "rule": "Maximize annualized return less half absolute closing drawdown, 30 or more trades. First grid entry breaks ties. No refit after 2015.",
+  "initial": 100000,
+  "bps": 5,
+  "TQQQ": {"stop":0.07,"target":0.15,"lock_trigger":0.06,"trail":0.05,"max_days":15,"cap":0.10,"vol_target":0.003},
+  "SQQQ": {"stop":0.05,"target":0.09,"lock_trigger":0.04,"trail":0.035,"max_days":6,"cap":0.06,"vol_target":0.002}
+}

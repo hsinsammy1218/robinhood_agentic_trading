@@ -189,3 +189,30 @@ The worker keeps all dry-run files under `/var/data/dry_run`.
 The dry-run writer uses full TLS hostname verification with the
 [Supabase production CA](https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt)
 bundled in the Python package. Review the CA before its April 2031 expiry.
+
+## Phase 4 forward paper trading
+
+The primary Render worker runs an isolated daily simulator alongside the legacy preview loop. No broker transport is used. The launch snapshot is the most recent completed US session and contains no fills. Each portfolio begins with $100,000 simulated cash. The books use adjusted fractional units, 5 bp per side and no interest on idle cash.
+
+- A uses the frozen Phase 3B daily strategy with TQQQ and SQQQ.
+- B accepts only the TQQQ leg of the same signal.
+- C spends 10% of starting capital including fees on QQQ on its first eligible open and holds it without rebalancing.
+
+The worker checks every 15 minutes. One hour after the scheduled exchange close, it can process a complete Yahoo Finance session. The prior recorded instruction determines the simulated open fill. Today's ETF range determines any protective exits, stop first if both barriers are touched. Gap exits fill at the open. New trailing stops take effect the next session. No simulated intraday fills are reported until the session is finalized. Five years of daily history warm up the indicators only. Missing or misaligned recent sessions block progression. Late sessions are processed in order. Adjusted prices rebase quantities and thresholds for corporate actions.
+
+Apply supabase/phase4.sql once before deployment. The existing restricted writer stores all three books as one dry-run event. In the Supabase SQL editor:
+
+```sql
+select session_date, portfolio, strategy, round(equity,2) as equity,
+       round(pnl,2) as pnl, round(return_pct,3) as return_pct,
+       round(max_dd_pct,3) as max_dd_pct, symbol, next_action
+from public.paper_latest order by portfolio;
+
+select session_date, portfolio, fill
+from public.paper_daily cross join lateral jsonb_array_elements(fills) as fill
+order by session_date desc, portfolio;
+```
+
+Use public.paper_daily for the full equity history. Its details JSON contains fees, units, stops, targets, realized gains, win counts and next weight. A paper_start row is a baseline. Performance begins with paper_close. Audit envelopes include the input bars and signal. The latest record should match the most recent finalized trading date, allowing an hour plus the polling interval.
+
+Local ledger /var/data/dry_run/logs/paper_v1.sqlite3 is the authoritative checkpoint and outbox. Keep it across releases. Do not delete or initialize it again. Each day commits locally first. Failed deliveries retry under the same unique key. To pause, place STOP beside the ledger. Removing STOP permits catch-up, including missed sessions. If a disk is lost, restore its snapshot before resuming. Never run a second worker against this series.

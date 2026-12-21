@@ -43,11 +43,16 @@ elif [[ "${RENDER:-}" == true ]]; then
   exit 1
 fi
 
+next_paper_poll=0
 while true; do
   if [[ -e "$LOG_DIR/STOP" ]]; then
     echo "[render_start] paused by STOP" >&2
     sleep "$POLL"
     continue
+  fi
+  if [[ -n "${DRY_AUDIT_DSN:-}" ]] && (( SECONDS >= next_paper_poll )); then
+    next_paper_poll=$((SECONDS + 900))
+    python -m robinhood_agentic.paper || echo "[paper] cycle failed, retrying in 15 minutes" >&2
   fi
   # 1) Produce/refresh signals. --market-hours-only makes this a no-op when the
   #    market is closed, so the loop can poll frequently without wasting API quota.
