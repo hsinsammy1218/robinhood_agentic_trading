@@ -13,3 +13,51 @@ insert-only dry audit login. Failed reports retry from SQLite on the next poll.
 Query `select * from public.penny99_daily order by session_date desc limit 90;`
 in the private SQL editor. Scanned counts attempts including skipped symbols.
 A zero count means no scan for that session. Win rate excludes open positions.
+
+### Local manual review
+
+Keep Render in dry run. In Robinhood open the MCP account, tap the connected
+agent and enable Trade approvals under Agent Settings → Safety Controls.
+Verify the toggle before each session. See [Robinhood's guide](https://robinhood.com/us/en/support/articles/trading-with-your-agent/).
+
+Run `bash penny99.sh` after the close plus one hour, before next open.
+During the next regular session run `.venv/bin/python -m research.penny.manual99`.
+Match the local date and pending candidate to the hosted report. Skip discrepancies,
+halts, stale or changed quotes and existing orders. Count reserved funds and working
+entries against the $99 budget and three slots. Never include margin. Inputs are
+self-reported. Confirm available funds, eligibility, quantity and price in Robinhood.
+Only you can enter and submit a ticket there. Review each actual fill and manage
+exits separately. The paper stop, target and five-session exit have no broker effect.
+The local STOP file blocks new previews only. It cannot cancel working orders.
+The generic ETF runner is separate. Leave its live settings disabled.
+
+### MCP-assisted proposals
+
+Use `bash mcp99.sh` for one local check, or `bash mcp99.sh --watch` for a
+foreground check every minute plus API time. Run from the repository root.
+The dedicated agent account must be unambiguous. Keep the same local ledger
+and use only this strategy in that account. Never enable the ETF live flags.
+Run the local evening scan as above for new entries. Compare it with Render.
+The MCP script reads the local SQLite snapshot, independently of Supabase.
+
+The tool reads positions, available unleveraged cash, open and advanced orders
+and pending approvals. Any unresolved orders block proposals. Check Robinhood
+directly when blocked. A simulated MCP review must return matching terms,
+clear checks and customer_approval_required=true. A typed approval is local
+only. It expires during review after 60 seconds and the program rechecks terms.
+Only one acknowledgment per account, day, symbol and side can be recorded.
+No order is sent to Robinhood's approval inbox or execution service. Enter
+and confirm the exact day limit yourself immediately, or skip it.
+Never submit twice. Check actual fills and working orders in Robinhood.
+
+Keep logs/penny99/manual.sqlite3 private and backed up. A matching broker
+limit buy after the acknowledgment, its filled quantity, average price and
+subsequent sales determine the managed position. Matching is by terms and
+time, so unrelated identical manual trades cannot be distinguished. Unmatched
+positions, changed basis or incomplete history require manual investigation.
+The bid triggers an exit review at fill minus one risk unit, fill plus two,
+or within 15 minutes of the fifth session close and thereafter during market hours.
+No standing protection exists. Polls can miss brief moves. A prompt pauses
+monitoring and errors stop the process. Ctrl-C or logs/penny99/STOP stops
+local reviews. Manage outstanding orders directly in Robinhood. Render and
+Supabase remain paper-only.

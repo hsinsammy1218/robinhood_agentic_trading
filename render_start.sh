@@ -43,6 +43,7 @@ elif [[ "${RENDER:-}" == true ]]; then
   exit 1
 fi
 
+echo "[penny99] paper scanner enabled, Robinhood submission disabled"
 next_paper_poll=0
 while true; do
   if [[ -e "$LOG_DIR/STOP" ]]; then
