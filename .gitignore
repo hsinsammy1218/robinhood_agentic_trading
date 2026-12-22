@@ -31,3 +31,4 @@ logs/*.log*
 /logs/runner_state.json
 /logs/STOP
 /logs/paper_v1.sqlite3*
+/logs/penny99/

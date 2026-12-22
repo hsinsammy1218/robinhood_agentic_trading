@@ -53,6 +53,7 @@ while true; do
   if [[ -n "${DRY_AUDIT_DSN:-}" ]] && (( SECONDS >= next_paper_poll )); then
     next_paper_poll=$((SECONDS + 900))
     python -m robinhood_agentic.paper || echo "[paper] cycle failed, retrying in 15 minutes" >&2
+    timeout 600 python -m research.penny.paper99 || echo "[penny99] cycle failed, retrying in 15 minutes" >&2
   fi
   # 1) Produce/refresh signals. --market-hours-only makes this a no-op when the
   #    market is closed, so the loop can poll frequently without wasting API quota.
