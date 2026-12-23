@@ -135,3 +135,25 @@ and potentially a fresh login. It never silently retries a consumed grant.
 Check broker orders and positions directly if renewal fails. Preflight
 still requires the current access token to outlast the next five sessions
 plus one hour. A refresh token alone cannot guarantee future access.
+
+### Live trading records
+
+Use the private SQL editor to run
+`select * from penny_live.daily order by day desc;` or
+`select * from penny_live.trades order by recorded_at desc;`.
+The $99.16 strategy ledger starts December 23, 2026. It excludes transfers,
+interest, manual orders and paper results. Performance uses cumulative
+broker quantities, average fill prices and fees on matched day orders.
+Realized P&L includes partial exits. A win counts only after the entire
+lot closes. Public unadjusted closing prices mark open shares.
+Drawdowns use daily closes. Stop investigating data gaps only after
+checking unresolved orders, missing fees, splits and broker position drift.
+
+The read-only reporter checks every five minutes plus processing time, with
+an hourly status record and a close from one hour after each market session.
+Daily rows wait for terminal order data. The live order journal is opened
+read-only. Keep reports.sqlite3 alongside it for retries and cached fills.
+The database login needs the additional transaction-local live write key.
+The paper pipeline never receives it. Database access is insert-only and
+delivery retries use deterministic event IDs. The reporter cannot place
+orders through its read-only MCP interface.

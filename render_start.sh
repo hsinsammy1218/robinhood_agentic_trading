@@ -13,6 +13,8 @@
 # the mounted persistent disk at $DATA_DIR so it survives deploys/restarts.
 set -euo pipefail
 # Isolate the opt-in process from the existing dry-run applications.
+penny_report="${PENNY99_REPORT_KEY:-}"
+unset PENNY99_REPORT_KEY
 penny_auth="${PENNY99_AUTHORIZATION:-}"
 penny_account="${PENNY99_ACCOUNT:-}"
 penny_key="${PENNY99_GRANT_KEY:-}"
@@ -65,6 +67,16 @@ if [[ "${PENNY99_MODE:-paper}" == automatic-live && -n "${RENDER_GIT_COMMIT:-}" 
       sleep 60
     done
   ) &
+  if [[ -n "$penny_report" ]]; then
+    (
+      export PENNY99_REPORT_KEY="$penny_report" PENNY99_ACCOUNT="$penny_account"
+      export PENNY99_GRANT_KEY="$penny_key"
+      while true; do
+        timeout 150 python -m research.penny.live_report || echo "[live-report] check failed" >&2
+        sleep 300
+      done
+    ) &
+  fi
 elif [[ "${PENNY99_MODE:-paper}" == preflight ]]; then
   (
     unset DRY_AUDIT_DSN
@@ -82,7 +94,7 @@ if [[ "${PENNY99_MODE:-paper}" == preflight && -n "$penny_key" ]]; then
     done
   ) &
 fi
-unset penny_auth penny_account penny_key penny_seed
+unset penny_report penny_auth penny_account penny_key penny_seed
 next_paper_poll=0
 while true; do
   if [[ -e "$LOG_DIR/STOP" ]]; then
