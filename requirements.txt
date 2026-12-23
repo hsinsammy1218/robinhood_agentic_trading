@@ -12,3 +12,4 @@ python-dotenv
 requests
 psycopg[binary]>=3.2.4,<4
 exchange-calendars>=4.8,<5
+cryptography>=43

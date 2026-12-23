@@ -16,6 +16,7 @@ import pandas as pd
 from robinhood_agentic.broker.mcp_transport import HttpMcpTransport
 from robinhood_agentic.local_ops import OFFICIAL_MCP_URL
 from robinhood_agentic.penny99 import size
+from .renew99 import authorization, expiry
 from .mcp99 import CAL, Blocked, TOOLS, exit_reason, number, quote, reconcile, require, rows, session
 
 SERVICE = "srv-dcg6aflg1s2s73degglg"
@@ -43,7 +44,7 @@ def connect(preflight=False):
     if not preflight:
         armed()
     account_id = os.environ["PENNY99_ACCOUNT"]
-    auth = os.environ["PENNY99_AUTHORIZATION"]
+    auth = authorization()
     require(auth.startswith("Bearer ") and account_id, "Missing credentials")
     transport = HttpMcpTransport(OFFICIAL_MCP_URL, headers={"Authorization": auth})
 
@@ -151,7 +152,7 @@ def budget():
 def check_lifetime(day):
     # Metadata only. The broker authenticates the credential on every call.
     try:
-        raw = os.environ["PENNY99_AUTHORIZATION"].split(".")[1]
+        raw = authorization().split(".")[1]
         expiry = datetime.fromtimestamp(json.loads(base64.urlsafe_b64decode(raw+"==="))["exp"], UTC)
     except Exception:
         raise Blocked("Credential expiry unavailable") from None
@@ -253,7 +254,7 @@ def preflight():
     read, account, _ = connect(preflight=True)
     positions, cash, working, pending, advanced = reconcile(read, account)
     require(not (positions or working or pending or advanced), "Account not flat")
-    require(cash > 0 and budget() > 0, "Check available dedicated cash")
+    require(cash >= budget() > 0, "Check available dedicated cash")
     setting = read("get_trade_approval_setting", account_number=account["account_number"])["setting"]
     require(setting["account_number"] == account["account_number"] and
             setting["human_must_approve_trades"] is False, "Check trade approvals")
@@ -263,6 +264,7 @@ def preflight():
     first = CAL.date_to_session(today, direction="next")
     if clock() >= CAL.session_open(first)+pd.Timedelta(minutes=15):
         first = CAL.next_session(first)
+    print(f"[penny99] access expires {datetime.fromtimestamp(expiry(authorization()), UTC):%Y-%m-%d %H:%M UTC}, required through {CAL.session_close(CAL.session_offset(first, 4))+pd.Timedelta(hours=1):%Y-%m-%d %H:%M UTC}", flush=True)
     check_lifetime(first)
     print("[penny99] read-only preflight passed, no orders enabled")
 

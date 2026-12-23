@@ -15,7 +15,9 @@ set -euo pipefail
 # Isolate the opt-in process from the existing dry-run applications.
 penny_auth="${PENNY99_AUTHORIZATION:-}"
 penny_account="${PENNY99_ACCOUNT:-}"
-unset PENNY99_AUTHORIZATION PENNY99_ACCOUNT
+penny_key="${PENNY99_GRANT_KEY:-}"
+penny_seed="${PENNY99_GRANT_SEED:-}"
+unset PENNY99_AUTHORIZATION PENNY99_ACCOUNT PENNY99_GRANT_KEY PENNY99_GRANT_SEED
 export TRADING_ENV=dry_run DRY_RUN=true AUTO_APPROVE=false
 export ENABLE_REAL_MCP=false ENABLE_REAL_MCP_ORDERS=false
 export POSITION_STATE_BACKEND=file LOG_BACKEND=jsonl
@@ -47,28 +49,40 @@ elif [[ "${RENDER:-}" == true ]]; then
   exit 1
 fi
 
+renew_penny_grant() {
+  [[ -n "$penny_key" ]] || return 0
+  PENNY99_GRANT_SEED="$penny_seed" PENNY99_GRANT_KEY="$penny_key" timeout 50 python -m research.penny.renew99
+}
 if [[ "${PENNY99_MODE:-paper}" == automatic-live && -n "${RENDER_GIT_COMMIT:-}" &&
       "${PENNY99_ARM_COMMIT:-}" == "$RENDER_GIT_COMMIT" ]]; then
   echo "[penny99] automatic execution requested, checking gates each cycle"
   (
     unset DRY_AUDIT_DSN
-    export PENNY99_AUTHORIZATION="$penny_auth" PENNY99_ACCOUNT="$penny_account"
+    export PENNY99_GRANT_KEY="$penny_key" PENNY99_AUTHORIZATION="$penny_auth" PENNY99_ACCOUNT="$penny_account"
     export TRADING_ENV=live DRY_RUN=false
     while true; do
-      timeout 120 python -m research.penny.auto99 || echo "[penny99] check broker and journal" >&2
+      renew_penny_grant && timeout 120 python -m research.penny.auto99 || echo "[penny99] check broker and journal" >&2
       sleep 60
     done
   ) &
 elif [[ "${PENNY99_MODE:-paper}" == preflight ]]; then
   (
     unset DRY_AUDIT_DSN
-    export PENNY99_AUTHORIZATION="$penny_auth" PENNY99_ACCOUNT="$penny_account"
-    timeout 90 python -m research.penny.auto99
+    export PENNY99_GRANT_KEY="$penny_key" PENNY99_AUTHORIZATION="$penny_auth" PENNY99_ACCOUNT="$penny_account"
+    renew_penny_grant && timeout 90 python -m research.penny.auto99
   ) || echo "[penny99] preflight failed, orders remain disabled" >&2
 else
   echo "[penny99] automatic entries and exits on paper only, Robinhood submission disabled"
 fi
-unset penny_auth penny_account
+if [[ "${PENNY99_MODE:-paper}" == preflight && -n "$penny_key" ]]; then
+  (
+    unset DRY_AUDIT_DSN
+    while sleep 3600; do
+      renew_penny_grant || exit 1
+    done
+  ) &
+fi
+unset penny_auth penny_account penny_key penny_seed
 next_paper_poll=0
 while true; do
   if [[ -e "$LOG_DIR/STOP" ]]; then

@@ -116,3 +116,22 @@ cash and marked positions, limited by PENNY99_CASH_CAP. Additional deposits
 do not increase the cap. The original $99 paper ledger remains independent.
 New entries require token coverage through the fifth session close plus an hour.
 A failed lifetime check does not prevent an exit with a still-valid token.
+
+### Hosted OAuth renewal
+
+Render is the sole refresh writer for this grant. Do not run the local
+refresh helper on the same grant or restore an old token from a backup.
+A separate fresh login may be needed on the laptop. Render holds the
+encryption key in PENNY99_GRANT_KEY. The initial encrypted public-client
+grant in PENNY99_GRANT_SEED is needed only once. Clear the seed after
+successful persistence. Never replace the key without a new grant.
+Rotated tokens are encrypted under /var/data/penny99-live/grant.enc.
+Access to both the worker settings and disk permits decryption.
+
+The renewal process checks hourly in preflight mode and before automatic
+cycles in armed mode. It renews when under 24 hours remain. An interrupted
+exchange marks the grant uncertain and requires operator investigation
+and potentially a fresh login. It never silently retries a consumed grant.
+Check broker orders and positions directly if renewal fails. Preflight
+still requires the current access token to outlast the next five sessions
+plus one hour. A refresh token alone cannot guarantee future access.
