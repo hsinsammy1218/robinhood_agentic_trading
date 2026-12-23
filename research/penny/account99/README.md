@@ -61,3 +61,52 @@ No standing protection exists. Polls can miss brief moves. A prompt pauses
 monitoring and errors stop the process. Ctrl-C or logs/penny99/STOP stops
 local reviews. Manage outstanding orders directly in Robinhood. Render and
 Supabase remain paper-only.
+
+### Optional automatic execution on the existing Render worker
+
+The default mode is paper. The separate process in auto99.py can send real
+regular-session day limit orders without a prompt. The generic ETF runner,
+paper scanner and Supabase performance series always remain simulations.
+Do not treat Supabase paper fills as live execution records.
+
+1. Use a dedicated, otherwise unused Robinhood MCP account. Check that there
+   are no holdings, orders or approvals and at most $99 of available cash.
+   The bot checks cash and unleveraged buying power. It cannot isolate other
+   strategies sharing the same account. In the MCP account, open the connected
+   agent → Agent Settings → Safety Controls → Trade approvals. Automatic mode
+   requires this off. This setting can affect other agents. See
+   [Robinhood's guide](https://robinhood.com/us/en/support/articles/trading-with-your-agent/).
+2. In the existing Render worker's Environment settings, privately configure
+   PENNY99_ACCOUNT with the eligible account number and PENNY99_AUTHORIZATION
+   with a valid full Bearer authorization header for the official MCP endpoint.
+   These credentials grant real trading access. Never paste them into a chat,
+   commit them, or put them in logs. Only use a trusted worker and build.
+   Set PENNY99_MODE to preflight, leave PENNY99_ARM_COMMIT unset and save
+   and deploy. Require the log line “read-only preflight passed”. Preflight
+   checks the account once at startup. It does not exercise order placement.
+3. Only when ready to risk real money, set PENNY99_ARM_COMMIT to the entire
+   reviewed 40-character Git SHA on the deployed service and PENNY99_MODE
+   to automatic-live. Save and deploy. This can start trading immediately
+   during regular hours. Do not change the other trading flags. Same-release
+   restarts resume. A new release disables the process including exits.
+4. To disarm, set PENNY99_MODE to paper, remove the arm value and redeploy.
+   For an emergency pause place STOP in /var/data/dry_run/logs or suspend
+   the worker. Verify open orders and positions in Robinhood yourself.
+   A pause cannot recall an order already sent. Remove unused credentials.
+
+The process polls every 60 seconds plus API time while running. Entries use
+the prior paper scan during the first 15 minutes of the next session with
+at most 1% spread. It checks exits first and sends at most one request per
+cycle and one per symbol, side and session. Stops and targets use actual
+average fills and current bids. The time exit starts 15 minutes before the
+fifth close. Day limits may remain unfilled. No broker-native protective
+stop is installed. Any working order, including a partial fill, blocks
+further actions until resolved. Manual intervention may be necessary.
+Bearer credentials expire and require replacement. API failures, halts,
+position drift, an expired credential or worker downtime can prevent exits.
+Monitor logs and broker activity. Paper results cannot establish live returns.
+
+The independent /var/data/penny99-live/orders.sqlite3 journal must survive
+restarts. The worker records a unique reference before submitting. It requires
+a matching closed broker order before proceeding. For unresolved submissions,
+check Robinhood directly. Never delete or reset the journal to force a retry.

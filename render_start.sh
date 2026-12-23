@@ -12,6 +12,10 @@
 # All durable state (journal, position_state, audit logs, runner_state) lives on
 # the mounted persistent disk at $DATA_DIR so it survives deploys/restarts.
 set -euo pipefail
+# Isolate the opt-in process from the existing dry-run applications.
+penny_auth="${PENNY99_AUTHORIZATION:-}"
+penny_account="${PENNY99_ACCOUNT:-}"
+unset PENNY99_AUTHORIZATION PENNY99_ACCOUNT
 export TRADING_ENV=dry_run DRY_RUN=true AUTO_APPROVE=false
 export ENABLE_REAL_MCP=false ENABLE_REAL_MCP_ORDERS=false
 export POSITION_STATE_BACKEND=file LOG_BACKEND=jsonl
@@ -43,7 +47,28 @@ elif [[ "${RENDER:-}" == true ]]; then
   exit 1
 fi
 
-echo "[penny99] paper scanner enabled, Robinhood submission disabled"
+if [[ "${PENNY99_MODE:-paper}" == automatic-live && -n "${RENDER_GIT_COMMIT:-}" &&
+      "${PENNY99_ARM_COMMIT:-}" == "$RENDER_GIT_COMMIT" ]]; then
+  echo "[penny99] automatic execution requested, checking gates each cycle"
+  (
+    unset DRY_AUDIT_DSN
+    export PENNY99_AUTHORIZATION="$penny_auth" PENNY99_ACCOUNT="$penny_account"
+    export TRADING_ENV=live DRY_RUN=false
+    while true; do
+      timeout 120 python -m research.penny.auto99 || echo "[penny99] check broker and journal" >&2
+      sleep 60
+    done
+  ) &
+elif [[ "${PENNY99_MODE:-paper}" == preflight ]]; then
+  (
+    unset DRY_AUDIT_DSN
+    export PENNY99_AUTHORIZATION="$penny_auth" PENNY99_ACCOUNT="$penny_account"
+    timeout 90 python -m research.penny.auto99
+  ) || echo "[penny99] preflight failed, orders remain disabled" >&2
+else
+  echo "[penny99] automatic entries and exits on paper only, Robinhood submission disabled"
+fi
+unset penny_auth penny_account
 next_paper_poll=0
 while true; do
   if [[ -e "$LOG_DIR/STOP" ]]; then
