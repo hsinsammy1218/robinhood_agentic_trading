@@ -14,6 +14,9 @@ PLAN = ("AAL", "buy", 2, D("2"), D(".05"), "entry")
 
 @pytest.fixture
 def setup(monkeypatch, tmp_path):
+    monkeypatch.setenv("PENNY99_CASH_CAP","99")
+    monkeypatch.setenv("PENNY99_AUTHORIZATION", "Bearer test." +
+                       a.base64.urlsafe_b64encode(b'{"exp":2100000000}').decode() + ".test")
     monkeypatch.setattr(a, "ROOT", tmp_path)
     monkeypatch.setattr(a, "PAPER", tmp_path/"paper")
     for k,v in dict(RENDER_SERVICE_ID=a.SERVICE, RENDER_GIT_COMMIT="a"*40,
@@ -123,5 +126,21 @@ def test_account_changes_during_review(setup,monkeypatch):
     monkeypatch.setattr(a,"reconcile",Mock(side_effect=[
         ({},D("99"),0,0,0), ({},D("90"),1,0,0)]))
     with pytest.raises(a.Blocked,match="Account changed"):
+        a.cycle(*setup)
+    setup[-1].assert_not_called()
+
+
+def test_account_sizing_is_capped_and_shrinks(setup,monkeypatch):
+    monkeypatch.setenv("PENNY99_CASH_CAP","99.25")
+    monkeypatch.setattr(a,"quote",lambda *_:(D("1.64"),D("1.645")))
+    assert a.decide(None,{},set(),D("500"),NOW)[2] == 3
+    assert a.decide(None,{},set(),D("50"),NOW)[2] == 1
+    assert not a.decide(None,{},set(),D("15"),NOW)
+
+
+def test_short_credential_blocks_buy(setup, monkeypatch):
+    token = a.base64.urlsafe_b64encode(b'{"exp":1798214995}').decode()
+    monkeypatch.setenv("PENNY99_AUTHORIZATION","Bearer test."+token+".test")
+    with pytest.raises(a.Blocked,match="expires"):
         a.cycle(*setup)
     setup[-1].assert_not_called()

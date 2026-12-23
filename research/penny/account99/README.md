@@ -70,7 +70,7 @@ paper scanner and Supabase performance series always remain simulations.
 Do not treat Supabase paper fills as live execution records.
 
 1. Use a dedicated, otherwise unused Robinhood MCP account. Check that there
-   are no holdings, orders or approvals and at most $99 of available cash.
+   are no holdings, orders or approvals and positive available cash. Set PENNY99_CASH_CAP to the authorized dollar budget (default 99).
    The bot checks cash and unleveraged buying power. It cannot isolate other
    strategies sharing the same account. In the MCP account, open the connected
    agent → Agent Settings → Safety Controls → Trade approvals. Automatic mode
@@ -110,3 +110,9 @@ The independent /var/data/penny99-live/orders.sqlite3 journal must survive
 restarts. The worker records a unique reference before submitting. It requires
 a matching closed broker order before proceeding. For unresolved submissions,
 check Robinhood directly. Never delete or reset the journal to force a retry.
+
+The automatic worker recomputes shares at the current ask from eligible settled
+cash and marked positions, limited by PENNY99_CASH_CAP. Additional deposits
+do not increase the cap. The original $99 paper ledger remains independent.
+New entries require token coverage through the fifth session close plus an hour.
+A failed lifetime check does not prevent an exit with a still-valid token.

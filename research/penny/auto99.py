@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal as D
+import base64
 import fcntl
 from hashlib import sha256
 import json
@@ -14,7 +15,7 @@ import pandas as pd
 
 from robinhood_agentic.broker.mcp_transport import HttpMcpTransport
 from robinhood_agentic.local_ops import OFFICIAL_MCP_URL
-from .manual99 import preview
+from robinhood_agentic.penny99 import size
 from .mcp99 import CAL, Blocked, TOOLS, exit_reason, number, quote, reconcile, require, rows, session
 
 SERVICE = "srv-dcg6aflg1s2s73degglg"
@@ -141,18 +142,40 @@ def snapshot():
     return json.loads(row[0]) if row else None
 
 
+def budget():
+    cap = number(os.getenv("PENNY99_CASH_CAP", "99"))
+    require(cap > 0 and cap == cap.quantize(D(".01")), "Invalid cash cap")
+    return cap
+
+
+def check_lifetime(day):
+    # Metadata only. The broker authenticates the credential on every call.
+    try:
+        raw = os.environ["PENNY99_AUTHORIZATION"].split(".")[1]
+        expiry = datetime.fromtimestamp(json.loads(base64.urlsafe_b64decode(raw+"==="))["exp"], UTC)
+    except Exception:
+        raise Blocked("Credential expiry unavailable") from None
+    require(expiry > CAL.session_close(CAL.session_offset(day, 4))+pd.Timedelta(hours=1),
+            "Credential expires before planned exit")
+
+
 def decide(read, held, seen, cash, now):
     day = session(now)
     date = str(day.date())
     cost = D(0)
+    marked = D(0)
     for sym, (qty, basis, risk, opened) in held.items():
         cost += basis*qty
         bid, _ = quote(read, sym)
+        marked += bid*qty
         reason = exit_reason(opened, basis, risk, bid, now)
         if reason:
             require((date, sym, "sell") not in seen, "Prior exit needs inspection")
             return sym, "sell", qty, bid, risk, reason
-    if (len(held) >= 3 or cash <= 0 or cost >= 99 or (not held and cash > 99) or
+    cap = budget()
+    available = min(cash, cap-cost)
+    equity = min(cap, cash+marked)
+    if (len(held) >= 3 or available <= 0 or
             now >= CAL.session_open(day)+pd.Timedelta(minutes=15)):
         return
     state = snapshot()
@@ -160,6 +183,7 @@ def decide(read, held, seen, cash, now):
         return
     require(CAL.session_close(pd.Timestamp(state["date"])) <= pd.Timestamp(state["checked_at"])
             < CAL.session_open(day), "Invalid scan time")
+    require(state["environment"] == "dry_run", "Unexpected scanner source")
     for row in state["pending"]:
         sym = row["symbol"]
         if (sym not in WATCH or sym in held or state["scan"].get(sym) != "checked"
@@ -168,8 +192,12 @@ def decide(read, held, seen, cash, now):
         bid, ask = quote(read, sym)
         if ask-bid > ask*D(".01"):
             continue
-        preview(state, now, sym, bid, ask, min(cash, D(99)-cost), 3-len(held))
-        return sym, "buy", row["qty"], ask, number(row["risk"]), "entry"
+        if sym in state["positions"] or not 80 <= row["score"] <= 100:
+            continue
+        risk = number(row["risk"])
+        qty = size(float(equity), float(available), float(ask), float(risk), row["dollars"])
+        if qty and qty*ask*D("1.005") <= min(available, equity*D(".05")):
+            return sym, "buy", qty, ask, risk, "entry"
 
 
 def cycle(db, read, account, submit):
@@ -184,6 +212,8 @@ def cycle(db, read, account, submit):
     if not plan:
         return
     sym, side, qty, price, risk, reason = plan
+    if side == "buy":
+        check_lifetime(day)
     account_id = account["account_number"]
     setting = read("get_trade_approval_setting", account_number=account_id)["setting"]
     require(setting["account_number"] == account_id and
@@ -223,11 +253,17 @@ def preflight():
     read, account, _ = connect(preflight=True)
     positions, cash, working, pending, advanced = reconcile(read, account)
     require(not (positions or working or pending or advanced), "Account not flat")
-    require(0 < cash <= 99, "Check available dedicated cash")
+    require(cash > 0 and budget() > 0, "Check available dedicated cash")
     setting = read("get_trade_approval_setting", account_number=account["account_number"])["setting"]
     require(setting["account_number"] == account["account_number"] and
             setting["human_must_approve_trades"] is False, "Check trade approvals")
     require(snapshot() is not None, "Missing paper scanner ledger")
+    print("[penny99] account and cash checks passed, no orders enabled", flush=True)
+    today = pd.Timestamp(clock().astimezone(CAL.tz).date())
+    first = CAL.date_to_session(today, direction="next")
+    if clock() >= CAL.session_open(first)+pd.Timedelta(minutes=15):
+        first = CAL.next_session(first)
+    check_lifetime(first)
     print("[penny99] read-only preflight passed, no orders enabled")
 
 
